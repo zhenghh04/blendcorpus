@@ -5,7 +5,9 @@
 from functools import reduce
 import math
 import operator
+import pickle
 
+import numpy as np
 import torch
 from typing import Optional
 import logging
@@ -121,6 +123,56 @@ def get_logger(
     if rank_zero_only and rank != 0:
         logger.setLevel("CRITICAL")
     return logger
+
+
+def atomic_np_save(path, array):
+    """Write a .npy file atomically.
+
+    Saves to a unique temp path in the same directory, then os.replace()s it
+    into place. os.replace is atomic within a filesystem on POSIX, so a
+    concurrent reader on another rank sees either the absent/old file or the
+    fully-written one -- never a torn one ("EOF: reading magic string" /
+    "mmap length is greater than file size"). This closes the build-then-load
+    race where one rank builds an index while others np.load it.
+
+    np.save appends ".npy" when the name lacks it, so we save to "<tmp>" and
+    replace whichever of "<tmp>"/"<tmp>.npy" it actually produced.
+    """
+    final = path if str(path).endswith(".npy") else str(path) + ".npy"
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    tmp = f"{final}.tmp.{os.getpid()}.{rank}"
+    np.save(tmp, array, allow_pickle=True)
+    saved = tmp if os.path.isfile(tmp) else tmp + ".npy"
+    os.replace(saved, final)
+
+
+def is_complete_npy(path):
+    """True if `path` is a readable, fully-written .npy file.
+
+    "Complete" means: exists, non-empty, and numpy can parse its header
+    (an mmap load validates the magic string + shape without reading the
+    whole array). Every filesystem access sits inside the try, so a
+    concurrent os.replace swapping the file between checks -- a TOCTOU --
+    returns False rather than raising.
+
+    Used both to validate an index cache before treating it as a hit and to
+    poll for a file another rank is still writing. Existence alone is not
+    enough: a truncated .npy left by an interrupted run reads as a cache hit,
+    so no rank rebuilds it and every rank then waits on a file that will
+    never be completed.
+    """
+    target = path if str(path).endswith(".npy") else str(path) + ".npy"
+    try:
+        if os.path.getsize(target) <= 0:
+            return False
+        np.load(target, allow_pickle=True, mmap_mode="r")
+        return True
+    except (ValueError, EOFError, OSError, pickle.UnpicklingError):
+        # pickle.UnpicklingError: with allow_pickle=True numpy falls back to
+        # pickle for any file lacking the .npy magic string, and that raises
+        # UnpicklingError, which is NOT an OSError/ValueError. Without it a
+        # junk file would propagate out of what is only a validity check.
+        return False
 
 
 def current_device_name():

@@ -12,7 +12,13 @@ import torch
 import numpy as np
 
 import blendcorpus.parallel_state as mpu
-from blendcorpus.utils import Profile, PerfTrace, get_logger
+from blendcorpus.utils import (
+    Profile,
+    PerfTrace,
+    get_logger,
+    atomic_np_save,
+    is_complete_npy,
+)
 
 logger = ezpz.get_logger(__name__)
 
@@ -73,7 +79,13 @@ class BlendableDataset(torch.utils.data.Dataset):
             sample_index_path = os.path.join(
                 data_cache_path, desc_hash + "_sample_index.npy"
             )
-            cache_hit = os.path.isfile(index_path) and os.path.isfile(sample_index_path)
+            # Complete, not merely present: a truncated index left by an
+            # interrupted run would otherwise read as a hit, so rank 0 skips
+            # the rebuild and every rank np.loads a file that can never be
+            # valid. Same check as the gpt_dataset cache paths.
+            cache_hit = is_complete_npy(index_path) and is_complete_npy(
+                sample_index_path
+            )
             cache_success = True
             if torch.distributed.get_rank() == 0 and not cache_hit:
                 logger.info(
@@ -87,10 +99,13 @@ class BlendableDataset(torch.utils.data.Dataset):
                     os.makedirs(os.path.dirname(index_path), exist_ok=True)
                     with open(desc_path, "wt") as fd:
                         fd.write(desc)
-                        np.save(index_path, dataset_index, allow_pickle=True)
-                        np.save(
-                            sample_index_path, dataset_sample_index, allow_pickle=True
-                        )
+                        # Atomic (temp + os.replace) like the gpt_dataset
+                        # cache writes: the barrier below orders ranks
+                        # against the rank-0 writer, but does nothing for a
+                        # reader that arrives mid-write on a shared
+                        # filesystem where the write is not yet visible.
+                        atomic_np_save(index_path, dataset_index)
+                        atomic_np_save(sample_index_path, dataset_sample_index)
                     logger.info(
                         f" > finished saving index map files in {time.perf_counter() - start_time} seconds"
                     )

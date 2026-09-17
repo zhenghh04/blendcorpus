@@ -797,19 +797,21 @@ def broadcast_data_in_model_parallel_group(keys, data, datatype):
 
     key_size, key_numel, total_numel = _build_key_size_numel_dictionaries(
         keys, data, group=group, rank=rank, src_rank=src_rank)
-    # from deepspeed.accelerator import get_accelerator
+    # Device selection via ezpz instead of deepspeed.accelerator, so this
+    # path has no DeepSpeed dependency. Resolved once and used by BOTH
+    # branches: the src rank's .to() and the non-src ranks' torch.empty()
+    # must land on the same device or the broadcast below mismatches.
+    device = ezpz.get_torch_device_type()
     # Pack on rank zero.
     if rank == 0:
         # Check that all keys have the same data type.
         _check_data_types(keys, data, datatype)
         # Flatten the data associated with the keys
-        # flatten_data = torch.cat(
-        #     [data[key].contiguous().view(-1) for key in keys], dim=0).to(get_accelerator().device_name())
         flatten_data = torch.cat(
-            [data[key].contiguous().view(-1) for key in keys], dim=0).to(ezpz.get_torch_device_type())
+            [data[key].contiguous().view(-1) for key in keys], dim=0).to(device)
     else:
         flatten_data = torch.empty(total_numel,
-                                   device=get_accelerator().current_device_name(),
+                                   device=device,
                                    dtype=datatype)
 
     # Broadcast
