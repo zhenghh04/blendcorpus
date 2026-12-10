@@ -28,7 +28,7 @@ classifiers = [
 dependencies = [
   "nltk",
   "numpy",
-  "ezpz @ git+https://github.com/saforem2/ezpz.git",
+  "ezpz-ai>=0.34.4",
   "sentencepiece",
   "mpi4py",
   "zstandard",
