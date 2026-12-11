@@ -22,11 +22,17 @@ from blendcorpus.data.dataset_utils import (
 from blendcorpus.data.indexed_dataset import make_dataset as make_indexed_dataset
 import blendcorpus.parallel_state as mpu
 
-from blendcorpus.utils import Profile  # PerfTrace, get_logger
+from blendcorpus.utils import (  # PerfTrace, get_logger
+    Profile,
+    atomic_np_save,
+    is_complete_npy,
+    wait_for_index_files,
+)
 
 logger = ezpz.get_logger(__name__)
 
 dlp = Profile("DATASET")
+
 
 def build_gpt_datasets(config):
     files = []
@@ -215,7 +221,11 @@ class BuildCorpusDataset(torch.utils.data.Dataset):
                 sample_index_path = os.path.join(
                     args.data_cache_path, desc_hash + "_sample_index.npy"
                 )
-                cache_hit = os.path.isfile(index_path) and os.path.isfile(
+                # Complete, not merely present: a truncated leftover must
+                # not read as a hit, or rank 0 skips the rebuild and every
+                # rank polls below until timeout (same reasoning as the
+                # discovery loop in _build_index_mappings).
+                cache_hit = is_complete_npy(index_path) and is_complete_npy(
                     sample_index_path
                 )
                 cache_success = True
@@ -232,16 +242,24 @@ class BuildCorpusDataset(torch.utils.data.Dataset):
                         os.makedirs(os.path.dirname(index_path), exist_ok=True)
                         with open(desc_path, "wt") as fd:
                             fd.write(desc)
-                            np.save(index_path, dataset_index, allow_pickle=True)
-                            np.save(
-                                sample_index_path,
-                                dataset_sample_index,
-                                allow_pickle=True,
+                            # Atomic writes (temp + os.replace) so a reader
+                            # racing in can't see a torn file. Together with
+                            # the wait_for_index_files poll below, this is
+                            # what makes the read path safe -- there is no
+                            # barrier between this write and the np.load
+                            # below. (build_corpus_datasets does have a
+                            # global barrier, but it sits AFTER _cache_indices
+                            # has already loaded both files, so it gates
+                            # nothing on this path.)
+                            atomic_np_save(index_path, dataset_index)
+                            atomic_np_save(
+                                sample_index_path, dataset_sample_index
                             )
                             logger.info(
                                 f" > finished saving {self.dataset_builders[0].corpus} corpus index map files in {time.perf_counter() - start_time} seconds"
                             )
-                    except OSError:
+                    except Exception:
+                        logger.exception("index cache build/save failed")
                         print(
                             f"There was an error trying to create the data cache directory ({args.data_cache_path})"
                         )
@@ -255,9 +273,26 @@ class BuildCorpusDataset(torch.utils.data.Dataset):
                         cache_success = False
                     self.dataset_index = dataset_index
                     self.dataset_sample_index = dataset_sample_index
-                torch.distributed.barrier(group=mpu.get_data_parallel_group())
-                torch.distributed.barrier(group=mpu.get_pipeline_model_parallel_group())
-                torch.distributed.barrier(group=mpu.get_data_parallel_group())
+                # Poll the files until rank 0 has finished writing them,
+                # instead of a barrier. The DP/PP-group barriers do NOT gate
+                # ranks whose TP coordinate != 0 against the global rank-0
+                # writer (their subgroups exclude rank 0, so the subgroup
+                # barriers self-satisfy and they race ahead to np.load before
+                # rank 0 has written -- FileNotFoundError / EOF / "mmap length
+                # > file size"). A plain global torch.distributed.barrier()
+                # here is unsafe: this load path is reachable non-uniformly
+                # across ranks (cache-hit vs cold-build branch), so a
+                # participation-mismatched collective here hangs the same way
+                # one did in _build_index_mappings (commit 74b09fd).
+                # wait_for_index_files polls files and is immune to that; its
+                # single advisory all-reduce (shared by every rank here)
+                # propagates rank 0's write failure so the waiters fail fast
+                # with the real cause instead of polling out the timeout.
+                wait_for_index_files(
+                    [index_path, sample_index_path],
+                    local_failed=not cache_success,
+                    local_builds=(torch.distributed.get_rank() == 0 and not cache_hit),
+                )
                 start_time = time.perf_counter()
                 logger.info(
                     f"> loading {self.dataset_builders[0].corpus} corpus dataset index: {index_path}"
@@ -457,6 +492,10 @@ def build_train_valid_test_datasets(
         torch.distributed.barrier(group=mpu.get_data_parallel_group())
         torch.distributed.barrier(group=mpu.get_pipeline_model_parallel_group())
         torch.distributed.barrier(group=mpu.get_data_parallel_group())
+        # DP/PP-group barriers don't gate TP-coord != 0 ranks against the
+        # global rank-0 builder (those ranks' subgroups exclude rank 0). Add a
+        # global barrier so all ranks wait for the cache writes before reading.
+        torch.distributed.barrier()
         logger.debug(
             f" >>> Finished building datasets (all ranks) in distributed way in {time.time() - start_time} seconds"
         )
@@ -988,10 +1027,18 @@ def _build_index_mappings(
             "sample": os.path.join(prefix, sample_idx_filename),
             "shuffle": os.path.join(prefix, shuffle_idx_filename),
         }
-        for f in idx_path.values():
-            if not os.path.isfile(f):
-                break
-        else:
+        # A cache hit requires the .npy indices to be COMPLETE, not merely
+        # present. os.path.isfile alone treats a truncated file -- left by an
+        # interrupted run, or by a pre-atomic-write version that np.save'd in
+        # place -- as a hit, so no rank rebuilds it and every rank then polls
+        # wait_for_index_files until timeout. Validating here makes the
+        # builder overwrite the bad entry instead. (.desc is plain text, so
+        # existence is the only check that applies to it.)
+        if not os.path.isfile(idx_path["desc"]):
+            continue
+        if all(
+            is_complete_npy(idx_path[k]) for k in ("doc", "sample", "shuffle")
+        ):
             # Found our files!
             build_indices = False
             break
@@ -1062,7 +1109,7 @@ def _build_index_mappings(
             # doc-idx.
             start_time = time.time()
             doc_idx = _build_doc_idx(documents, num_epochs, np_rng, separate_last_epoch)
-            np.save(idx_path["doc"], doc_idx, allow_pickle=True)
+            atomic_np_save(idx_path["doc"], doc_idx)
             logger.debug(
                 " > elasped time to build and save doc-idx mapping "
                 "(seconds): {:4f}".format(time.time() - start_time)
@@ -1083,7 +1130,7 @@ def _build_index_mappings(
                 tokens_per_epoch,
                 torch.distributed.get_rank() == 0,
             )
-            np.save(idx_path["sample"], sample_idx, allow_pickle=True)
+            atomic_np_save(idx_path["sample"], sample_idx)
             logger.debug(
                 " > elasped time to build and save sample-idx mapping "
                 "(seconds): {:4f}".format(time.time() - start_time)
@@ -1099,12 +1146,13 @@ def _build_index_mappings(
             shuffle_idx = _build_shuffle_idx(
                 num_samples_, sample_idx.shape[0] - 1, np_rng
             )
-            np.save(idx_path["shuffle"], shuffle_idx, allow_pickle=True)
+            atomic_np_save(idx_path["shuffle"], shuffle_idx)
             logger.debug(
                 " > elasped time to build and save shuffle-idx mapping"
                 " (seconds): {:4f}".format(time.time() - start_time)
             )
-        except OSError:
+        except Exception:
+            logger.exception("index cache build/save failed")
             print(
                 f"There was an error trying to create the data cache directory ({data_cache_dir})"
             )
@@ -1119,6 +1167,38 @@ def _build_index_mappings(
             )
             print("write access to.")
             data_cache_success = False
+
+    # Build-then-load race fix (deadlock-free). This function is called
+    # per-corpus x per-split via build_dataset, and whether a rank takes the
+    # build branch above is data-dependent (cache-hit vs miss), so a
+    # torch.distributed.barrier() here fires a mismatched number of times
+    # across ranks -> oneCCL allreduce_scaleout participation mismatch / hang
+    # ("atl_comm->wait fails with status: 1"), seen on 80B TP=4 / 744 ranks
+    # (this is why an earlier barrier attempt was reverted). Instead we make
+    # the race impossible without any collective on the critical path:
+    #   1. the builder writes each .npy atomically (atomic_np_save: temp +
+    #      os.replace), so a reader never sees a torn file; and
+    #   2. every rank polls until all three files are complete
+    #      (wait_for_index_files) before np.load, so a non-builder rank
+    #      (cache-hit branch, or simply a different rank than the builder)
+    #      cannot read an index another rank is still producing.
+    # File-polling instead of a barrier => immune to the participation
+    # -mismatch deadlock regardless of the data-dependent call count. This
+    # site has NO barrier of any kind, global or subgroup; the sibling
+    # _cache_indices / build_corpus_datasets / blendable_dataset paths keep
+    # their barriers (they sit next to pre-existing all-rank subgroup
+    # barriers and are reached uniformly).
+    #
+    # local_failed/local_builds say which side of the build branch this rank
+    # took. The wait helper shares both with the world through one advisory
+    # all-reduce: if every rank that took the build branch failed, all ranks
+    # fail fast instead of polling out the full timeout; a peer that
+    # published a complete cache still wins.
+    wait_for_index_files(
+        [idx_path["doc"], idx_path["sample"], idx_path["shuffle"]],
+        local_failed=not data_cache_success,
+        local_builds=build_indices,
+    )
 
     # Load mappings.
     start_time = time.time()

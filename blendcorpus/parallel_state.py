@@ -2,6 +2,7 @@
 
 """Model and data parallel groups."""
 
+import ezpz
 import torch
 from typing import Optional
 
@@ -772,6 +773,60 @@ def is_rank_0():
 _MAX_DATA_DIM = 5
 
 
+def _check_data_types(keys, data, datatype):
+    """Check that every tensor in `data` has dtype `datatype`.
+
+    Non-source ranks may not hold the values at all (they learn shapes
+    from the broadcast), so keys missing from `data` are skipped.
+    """
+    for key in keys:
+        if key not in data:
+            continue
+        assert (
+            data[key].dtype == datatype
+        ), f"data[{key!r}] has dtype {data[key].dtype}, expected {datatype}"
+
+
+def _build_key_size_numel_dictionaries(keys, data, group=None, rank=None, src_rank=None):
+    """Agree on per-key shapes and total element count across `group`.
+
+    The source rank reads the true shapes from `data`; the other ranks
+    receive them over the group so every rank allocates a matching flat
+    buffer for the broadcast. Returns (key_size, key_numel, total_numel),
+    where key_size[key] is a list of ints.
+    """
+    if rank is None:
+        rank = torch.distributed.get_rank(group=group)
+    if src_rank is None:
+        src_rank = 0
+    is_src = rank == src_rank
+
+    key_size = {}
+    key_numel = {}
+    total_numel = 0
+    for key in keys:
+        if is_src:
+            shape = list(data[key].shape)
+            assert len(shape) <= _MAX_DATA_DIM, f"data[{key!r}] has too many dims"
+            payload = [len(shape), *shape]
+            payload += [0] * (_MAX_DATA_DIM + 1 - len(payload))
+        else:
+            payload = [0] * (_MAX_DATA_DIM + 1)
+        size_tensor = torch.tensor(payload, dtype=torch.long, device="cpu")
+        torch.distributed.broadcast(size_tensor, src=src_rank, group=group)
+        received = size_tensor.tolist()
+        shape = received[1:received[0] + 1]
+        numel = 1
+        for dim in shape:
+            numel *= dim
+        key_size[key] = shape
+        key_numel[key] = numel
+        total_numel += numel
+
+    total = torch.tensor([total_numel], dtype=torch.long, device="cpu")
+    torch.distributed.broadcast(total, src=src_rank, group=group)
+    return key_size, key_numel, int(total.item())
+
 
 def broadcast_data_in_model_parallel_group(keys, data, datatype):
     """Broadcast data from rank zero of each model parallel group to the
@@ -796,17 +851,21 @@ def broadcast_data_in_model_parallel_group(keys, data, datatype):
 
     key_size, key_numel, total_numel = _build_key_size_numel_dictionaries(
         keys, data, group=group, rank=rank, src_rank=src_rank)
-    from deepspeed.accelerator import get_accelerator
+    # Device selection via ezpz instead of deepspeed.accelerator, so this
+    # path has no DeepSpeed dependency. Resolved once and used by BOTH
+    # branches: the src rank's .to() and the non-src ranks' torch.empty()
+    # must land on the same device or the broadcast below mismatches.
+    device = ezpz.get_torch_device_type()
     # Pack on rank zero.
     if rank == 0:
         # Check that all keys have the same data type.
         _check_data_types(keys, data, datatype)
         # Flatten the data associated with the keys
         flatten_data = torch.cat(
-            [data[key].contiguous().view(-1) for key in keys], dim=0).to(get_accelerator().device_name())
+            [data[key].contiguous().view(-1) for key in keys], dim=0).to(device)
     else:
         flatten_data = torch.empty(total_numel,
-                                   device=get_accelerator().current_device_name(),
+                                   device=device,
                                    dtype=datatype)
 
     # Broadcast

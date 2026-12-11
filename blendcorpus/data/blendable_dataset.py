@@ -12,7 +12,14 @@ import torch
 import numpy as np
 
 import blendcorpus.parallel_state as mpu
-from blendcorpus.utils import Profile, PerfTrace, get_logger
+from blendcorpus.utils import (
+    Profile,
+    PerfTrace,
+    get_logger,
+    atomic_np_save,
+    is_complete_npy,
+    wait_for_index_files,
+)
 
 logger = ezpz.get_logger(__name__)
 
@@ -73,7 +80,13 @@ class BlendableDataset(torch.utils.data.Dataset):
             sample_index_path = os.path.join(
                 data_cache_path, desc_hash + "_sample_index.npy"
             )
-            cache_hit = os.path.isfile(index_path) and os.path.isfile(sample_index_path)
+            # Complete, not merely present: a truncated index left by an
+            # interrupted run would otherwise read as a hit, so rank 0 skips
+            # the rebuild and every rank loads a file that can never be
+            # valid. Same check as the gpt_dataset cache paths.
+            cache_hit = is_complete_npy(index_path) and is_complete_npy(
+                sample_index_path
+            )
             cache_success = True
             if torch.distributed.get_rank() == 0 and not cache_hit:
                 logger.info(
@@ -87,14 +100,18 @@ class BlendableDataset(torch.utils.data.Dataset):
                     os.makedirs(os.path.dirname(index_path), exist_ok=True)
                     with open(desc_path, "wt") as fd:
                         fd.write(desc)
-                        np.save(index_path, dataset_index, allow_pickle=True)
-                        np.save(
-                            sample_index_path, dataset_sample_index, allow_pickle=True
-                        )
+                        # Atomic (temp + os.replace) like the gpt_dataset
+                        # cache writes: the barrier below orders ranks
+                        # against the rank-0 writer, but does nothing for a
+                        # reader that arrives mid-write on a shared
+                        # filesystem where the write is not yet visible.
+                        atomic_np_save(index_path, dataset_index)
+                        atomic_np_save(sample_index_path, dataset_sample_index)
                     logger.info(
                         f" > finished saving index map files in {time.perf_counter() - start_time} seconds"
                     )
-                except OSError:
+                except Exception:
+                    logger.exception("index cache build/save failed")
                     logger.info(
                         " ".join(
                             [
@@ -110,21 +127,21 @@ class BlendableDataset(torch.utils.data.Dataset):
                     cache_success = False
                 self.dataset_index = dataset_index
                 self.dataset_sample_index = dataset_sample_index
-            # XXX:
-            # I don't think the following piece of code is necessary any more;
-            # I commented them out now
-            # counts = get_accelerator().LongTensor([cache_success])
-            # torch.distributed.all_reduce(counts, group=mpu.get_data_parallel_group())
-            # torch.distributed.all_reduce(counts, group=mpu.get_pipeline_model_parallel_group())
-            # if counts[0].item() != (
-            #         torch.distributed.get_world_size() //
-            #         torch.distributed.get_world_size(group=mpu.get_tensor_model_parallel_group()) //
-            #         torch.distributed.get_world_size(group=mpu.get_sequence_parallel_group())):
-            #     logger.info("Data index creation unsuccessful, exiting.")
-            #     exit()
+            # Rank 0 is the only writer; its cache_success flag lives in
+            # its local frame, so share it with the waiting ranks through
+            # one world-group all-reduce inside the wait. If rank 0 failed
+            # and published nothing, every rank raises the real error
+            # instead of a late FileNotFoundError or a silent 30-minute
+            # poll.
+            wait_for_index_files(
+                [index_path, sample_index_path],
+                local_failed=not cache_success,
+                local_builds=(torch.distributed.get_rank() == 0 and not cache_hit),
+            )
             torch.distributed.barrier(group=mpu.get_data_parallel_group())
             torch.distributed.barrier(group=mpu.get_pipeline_model_parallel_group())
             torch.distributed.barrier(group=mpu.get_data_parallel_group())
+            torch.distributed.barrier()
 
             start_time = time.perf_counter()
             logger.info(f"> loading blendable dataset index: {index_path}")
