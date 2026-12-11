@@ -4,6 +4,7 @@
 
 import hashlib
 import os
+import pickle
 import time
 
 import ezpz
@@ -122,18 +123,30 @@ class BlendableDataset(torch.utils.data.Dataset):
             #         torch.distributed.get_world_size(group=mpu.get_sequence_parallel_group())):
             #     logger.info("Data index creation unsuccessful, exiting.")
             #     exit()
-            torch.distributed.barrier(group=mpu.get_data_parallel_group())
-            torch.distributed.barrier(group=mpu.get_pipeline_model_parallel_group())
-            torch.distributed.barrier(group=mpu.get_data_parallel_group())
+            # Global barrier so that ALL ranks (including those in different
+            # TP groups) wait for rank 0 to finish writing cache files.
+            torch.distributed.barrier()
+
+            def _load_with_retry(path, label, max_retries=30, delay=2.0):
+                for attempt in range(max_retries):
+                    try:
+                        return np.load(path, allow_pickle=True, mmap_mode="r")
+                    except (EOFError, ValueError, FileNotFoundError, OSError, pickle.UnpicklingError) as e:
+                        if attempt < max_retries - 1:
+                            logger.warning(
+                                f" > retry {attempt + 1}/{max_retries} loading "
+                                f"{label} from {path}: {e}"
+                            )
+                            time.sleep(delay)
+                        else:
+                            raise
 
             start_time = time.perf_counter()
             logger.info(f"> loading blendable dataset index: {index_path}")
-            self.dataset_index = np.load(index_path, allow_pickle=True, mmap_mode="r")
+            self.dataset_index = _load_with_retry(index_path, "blendable-index")
             assert self.dataset_index.size == self.size
             logger.info(f"> loading blendable dataset sample index: {sample_index_path}")
-            self.dataset_sample_index = np.load(
-                sample_index_path, allow_pickle=True, mmap_mode="r"
-            )
+            self.dataset_sample_index = _load_with_retry(sample_index_path, "blendable-sample-index")
             assert self.dataset_sample_index.size == self.size
             logger.info(
                 f"> finished loading in {time.perf_counter() - start_time} seconds"
