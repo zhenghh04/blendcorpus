@@ -26,59 +26,12 @@ from blendcorpus.utils import (  # PerfTrace, get_logger
     Profile,
     atomic_np_save,
     is_complete_npy,
+    wait_for_index_files,
 )
 
 logger = ezpz.get_logger(__name__)
 
 dlp = Profile("DATASET")
-
-
-# How long _wait_for_index_files polls before giving up. A cold build of a
-# large corpus index legitimately takes many minutes, so the default is
-# generous; override with BLENDCORPUS_INDEX_WAIT_TIMEOUT (seconds) when a
-# site knows its builds are faster and wants to fail sooner.
-_INDEX_WAIT_TIMEOUT = float(os.environ.get("BLENDCORPUS_INDEX_WAIT_TIMEOUT", 1800.0))
-
-
-def _wait_for_index_files(paths, timeout=None, poll=0.5, writer_failed=False):
-    """Block until every path exists and is a fully-written .npy, or raise
-    on timeout. Used before np.load so a rank that did NOT build the index
-    (cache-hit branch, or a different rank than the builder) does not read
-    a file the builder is still producing. Polling files -- not a
-    torch.distributed collective -- so it is immune to the participation
-    -mismatch deadlock that a barrier hits in this per-corpus/per-split,
-    data-dependent call path (see the NOTE in _build_index_mappings).
-
-    `writer_failed` says THIS rank took the build branch and its writes
-    raised (permission denied, disk full). Waiting the full timeout for a
-    file this rank just failed to produce turns a clear I/O error into a
-    silent 30-minute startup stall, so fail on the real cause instead.
-
-    One check first: _build_index_mappings has no rank gate, so several
-    ranks may build the same index concurrently. If a peer already wrote a
-    complete file, this rank can use it even though its own write failed --
-    so only raise when the files are actually absent/incomplete. That keeps
-    the fail-fast for the real case (a bad --data-cache-path, which fails
-    for every rank) without regressing the partial-failure case.
-    """
-    timeout = _INDEX_WAIT_TIMEOUT if timeout is None else timeout
-    if writer_failed and not all(is_complete_npy(p) for p in paths):
-        raise RuntimeError(
-            "index cache write failed on this rank (see the error logged "
-            "above, typically a permission or disk-space problem with "
-            "--data-cache-path) and no other rank has supplied a complete "
-            f"index; refusing to wait {timeout:.0f}s for files that are not "
-            f"going to appear: {list(paths)}"
-        )
-    start = time.time()
-    for p in paths:
-        target = p if p.endswith(".npy") else p + ".npy"
-        while not is_complete_npy(target):
-            if time.time() - start > timeout:
-                raise TimeoutError(
-                    f"index file not complete after {timeout:.0f}s: {target}"
-                )
-            time.sleep(poll)
 
 
 def build_gpt_datasets(config):
@@ -291,7 +244,7 @@ class BuildCorpusDataset(torch.utils.data.Dataset):
                             fd.write(desc)
                             # Atomic writes (temp + os.replace) so a reader
                             # racing in can't see a torn file. Together with
-                            # the _wait_for_index_files poll below, this is
+                            # the wait_for_index_files poll below, this is
                             # what makes the read path safe -- there is no
                             # barrier between this write and the np.load
                             # below. (build_corpus_datasets does have a
@@ -305,7 +258,8 @@ class BuildCorpusDataset(torch.utils.data.Dataset):
                             logger.info(
                                 f" > finished saving {self.dataset_builders[0].corpus} corpus index map files in {time.perf_counter() - start_time} seconds"
                             )
-                    except OSError:
+                    except Exception:
+                        logger.exception("index cache build/save failed")
                         print(
                             f"There was an error trying to create the data cache directory ({args.data_cache_path})"
                         )
@@ -325,22 +279,19 @@ class BuildCorpusDataset(torch.utils.data.Dataset):
                 # writer (their subgroups exclude rank 0, so the subgroup
                 # barriers self-satisfy and they race ahead to np.load before
                 # rank 0 has written -- FileNotFoundError / EOF / "mmap length
-                # > file size" across ~(1 - 1/TP) of ranks at TP>1, observed on
-                # agpt_20b TP=1 @ 192 ranks cold-build, job 12469786). A plain
-                # global torch.distributed.barrier() here is unsafe: this load
-                # path is reachable non-uniformly across ranks (cache-hit vs
-                # cold-build branch), so a collective barrier risks the same
-                # participation-mismatch hang we hit + reverted in
-                # _build_index_mappings (commit 74b09fd). _wait_for_index_files
-                # is a file poll (no collective), immune to that, and pairs
-                # with the atomic_np_save above (temp + os.replace) so a
-                # reader sees either no file or the complete file -- never torn.
-                # cache_success is False only on rank 0 when its writes raised
-                # OSError; with no writer left, fail on that cause instead of
-                # polling out the full timeout.
-                _wait_for_index_files(
+                # > file size"). A plain global torch.distributed.barrier()
+                # here is unsafe: this load path is reachable non-uniformly
+                # across ranks (cache-hit vs cold-build branch), so a
+                # participation-mismatched collective here hangs the same way
+                # one did in _build_index_mappings (commit 74b09fd).
+                # wait_for_index_files polls files and is immune to that; its
+                # single advisory all-reduce (shared by every rank here)
+                # propagates rank 0's write failure so the waiters fail fast
+                # with the real cause instead of polling out the timeout.
+                wait_for_index_files(
                     [index_path, sample_index_path],
-                    writer_failed=not cache_success,
+                    local_failed=not cache_success,
+                    local_builds=(torch.distributed.get_rank() == 0 and not cache_hit),
                 )
                 start_time = time.perf_counter()
                 logger.info(
@@ -1080,7 +1031,7 @@ def _build_index_mappings(
         # present. os.path.isfile alone treats a truncated file -- left by an
         # interrupted run, or by a pre-atomic-write version that np.save'd in
         # place -- as a hit, so no rank rebuilds it and every rank then polls
-        # _wait_for_index_files until timeout. Validating here makes the
+        # wait_for_index_files until timeout. Validating here makes the
         # builder overwrite the bad entry instead. (.desc is plain text, so
         # existence is the only check that applies to it.)
         if not os.path.isfile(idx_path["desc"]):
@@ -1200,7 +1151,8 @@ def _build_index_mappings(
                 " > elasped time to build and save shuffle-idx mapping"
                 " (seconds): {:4f}".format(time.time() - start_time)
             )
-        except OSError:
+        except Exception:
+            logger.exception("index cache build/save failed")
             print(
                 f"There was an error trying to create the data cache directory ({data_cache_dir})"
             )
@@ -1223,11 +1175,11 @@ def _build_index_mappings(
     # across ranks -> oneCCL allreduce_scaleout participation mismatch / hang
     # ("atl_comm->wait fails with status: 1"), seen on 80B TP=4 / 744 ranks
     # (this is why an earlier barrier attempt was reverted). Instead we make
-    # the race impossible without any collective:
+    # the race impossible without any collective on the critical path:
     #   1. the builder writes each .npy atomically (atomic_np_save: temp +
     #      os.replace), so a reader never sees a torn file; and
     #   2. every rank polls until all three files are complete
-    #      (_wait_for_index_files) before np.load, so a non-builder rank
+    #      (wait_for_index_files) before np.load, so a non-builder rank
     #      (cache-hit branch, or simply a different rank than the builder)
     #      cannot read an index another rank is still producing.
     # File-polling instead of a barrier => immune to the participation
@@ -1237,12 +1189,15 @@ def _build_index_mappings(
     # their barriers (they sit next to pre-existing all-rank subgroup
     # barriers and are reached uniformly).
     #
-    # data_cache_success is False only when THIS rank took the build branch
-    # and its writes raised OSError -- then no writer remains, so fail on the
-    # real cause rather than polling out the full timeout.
-    _wait_for_index_files(
+    # local_failed/local_builds say which side of the build branch this rank
+    # took. The wait helper shares both with the world through one advisory
+    # all-reduce: if every rank that took the build branch failed, all ranks
+    # fail fast instead of polling out the full timeout; a peer that
+    # published a complete cache still wins.
+    wait_for_index_files(
         [idx_path["doc"], idx_path["sample"], idx_path["shuffle"]],
-        writer_failed=not data_cache_success,
+        local_failed=not data_cache_success,
+        local_builds=build_indices,
     )
 
     # Load mappings.

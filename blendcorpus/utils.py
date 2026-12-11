@@ -3,15 +3,24 @@
 """Utility functions used throughout Megatron core"""
 
 from functools import reduce
+
 import math
 import operator
 import pickle
+import time
 
 import numpy as np
 import torch
 from typing import Optional
 import logging
 import os
+
+# How long wait_for_index_files polls before giving up. A cold build of a
+# large corpus index legitimately takes many minutes, so the default is
+# generous; override with BLENDCORPUS_INDEX_WAIT_TIMEOUT (seconds) when a
+# site knows its builds are faster and wants to fail sooner.
+_INDEX_WAIT_TIMEOUT = float(os.environ.get("BLENDCORPUS_INDEX_WAIT_TIMEOUT", 1800.0))
+logger = logging.getLogger(__name__)
 
 _DLIO_PROFILER_EXIST = True
 _DFTRACER_EXIST = True
@@ -173,6 +182,125 @@ def is_complete_npy(path):
         # UnpicklingError, which is NOT an OSError/ValueError. Without it a
         # junk file would propagate out of what is only a validity check.
         return False
+
+
+def wait_for_index_files(
+    paths,
+    timeout=None,
+    poll=0.5,
+    *,
+    local_failed=False,
+    local_builds=False,
+    flag_timeout=30.0,
+):
+    """Block until every path exists and is a fully-written .npy, or raise.
+
+    Used before np.load so a rank that did NOT build the index (cache-hit
+    branch, or a different rank than the builder) does not read a file the
+    builder is still producing. Polling files -- not a torch.distributed
+    collective for the wait itself -- so it is immune to the
+    participation-mismatch deadlock that a barrier hits in this
+    per-corpus/per-split, data-dependent call path (see the NOTE in
+    _build_index_mappings).
+
+    `local_builds` says THIS rank took the build/write path; `local_failed`
+    says its writes raised, so `local_failed` implies `local_builds`. Both
+    are shared with the other ranks through ONE non-blocking world-group
+    all-reduce, polled with a timeout while the files are awaited. The
+    collective is strictly advisory: the file poll is the real wait, so a
+    slow or broken backend degrades to plain poll-until-timeout instead of
+    hanging here, and a file that lands always wins. If the all-reduce
+    errors or does not complete within `flag_timeout` seconds, this falls
+    back to poll-until-timeout with no failure propagation.
+
+    With the shared counts, once they are known the outcome is decided on
+    every rank alike, so nobody waits on files nobody will write:
+
+    * failed == builds > 0 (every builder reported failure) -> fail fast
+      with RuntimeError, on all ranks including pure waiters;
+    * builds > failed (at least one builder reported no error) -> keep
+      polling; a complete file that lands wins, and absence until `timeout`
+      raises TimeoutError. A peer's late publish therefore always beats a
+      sibling's local write error;
+    * builds == 0 (nobody took the build branch) -> plain poll until
+      `timeout`, then TimeoutError.
+    """
+    timeout = _INDEX_WAIT_TIMEOUT if timeout is None else timeout
+    files = [p if str(p).endswith(".npy") else str(p) + ".npy" for p in paths]
+
+    def complete():
+        return all(is_complete_npy(p) for p in files)
+
+    distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
+
+    # Advisory, non-blocking all-reduce: the file poll below is the real
+    # wait, so a slow or broken collective never hangs this call; it only
+    # decides whether we may fail fast when nobody is coming to publish.
+    flag = None
+    work = None
+    if distributed:
+        try:
+            backend = torch.distributed.get_backend()
+            device = {"nccl": "cuda", "xpu": "xpu"}.get(backend, "cpu")
+            flag = torch.tensor(
+                [int(local_failed), int(local_builds)],
+                dtype=torch.int32,
+                device=device,
+            )
+            work = torch.distributed.all_reduce(
+                flag, op=torch.distributed.ReduceOp.SUM, async_op=True
+            )
+        except Exception as exc:  # advisory only: fall back to plain polling
+            logger.warning(
+                f"wait_for_index_files: could not start failure-flag all-reduce ({exc!r}); "
+                "falling back to polling without writer-failure propagation"
+            )
+            flag = None
+            work = None
+
+    # monotonic, not time.time: an NTP step must not extend or shorten the wait.
+    start = time.monotonic()
+    builds = failed = None  # None until the all-reduce completes
+    if not distributed:
+        failed, builds = int(local_failed), int(local_builds)
+    while (elapsed := time.monotonic() - start) <= timeout:
+        if complete():
+            return
+        if work is not None:
+            # Resolve the advisory all-reduce once it is ready, or give up on
+            # it after flag_timeout seconds (peers still poll on files).
+            if work.is_completed():
+                failed, builds = int(flag[0].item()), int(flag[1].item())
+                work = None
+            elif elapsed >= flag_timeout:
+                logger.warning(
+                    "wait_for_index_files: failure-flag all-reduce did not "
+                    "complete within %.0fs; polling files without it",
+                    flag_timeout,
+                )
+                work = None
+        if builds is not None and builds > 0 and failed >= builds:
+            # Every rank that tried to build reported failure; no complete
+            # file is coming.
+            raise RuntimeError(
+                "index cache write failed on every rank that attempted it "
+                "(typically a permission or disk-space problem with the "
+                f"configured --data-cache-path): {files}"
+            )
+        time.sleep(poll)
+    if complete():
+        return
+    if failed:
+        raise RuntimeError(
+            "index cache write failed on at least one rank (typically a "
+            "permission or disk-space problem with the configured "
+            f"--data-cache-path) and no complete cache appeared within "
+            f"{timeout:.0f}s: {files}"
+        )
+    raise TimeoutError(
+        f"index file not complete after {timeout:.0f}s: "
+        + ", ".join(p for p in files if not is_complete_npy(p))
+    )
 
 
 def current_device_name():
