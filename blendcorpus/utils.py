@@ -22,6 +22,71 @@ import os
 _INDEX_WAIT_TIMEOUT = float(os.environ.get("BLENDCORPUS_INDEX_WAIT_TIMEOUT", 1800.0))
 logger = logging.getLogger(__name__)
 
+# torch.distributed backend -> the device type its collectives must run on.
+# The failure-flag all-reduce allocates its tensor on the collective's
+# device; NCCL refuses CPU tensors outright, and the XPU backends shipped by
+# the XPU wheels are named "xccl" (and older releases "ccl"), which a naive
+# {"nccl": "cuda", "xpu": "xpu"} lookup would miss -- landing on CPU and
+# failing the collective, i.e. silently degrading to poll-only on exactly the
+# XPU stack this repo targets.
+_BACKEND_DEVICE_TYPES = {
+    "nccl": "cuda",
+    "ccl": "xpu",
+    "xccl": "xpu",
+    "xpu": "xpu",
+    "gloo": "cpu",
+}
+
+
+def _collective_device(backend):
+    """Device a collective tensor must live on for `backend`, or None.
+
+    None means "unknown backend -- let the caller assume CPU", which matches
+    gloo. Never guess an accelerator for a backend we do not recognize:
+    picking CUDA for a mystery backend on a CPU-only node would be worse
+    than picking CPU and letting the all-reduce fail advisably.
+    """
+    if not backend:
+        return None
+    return _BACKEND_DEVICE_TYPES.get(backend.lower())
+
+
+def _device_available(device_type):
+    """True if this torch build has the accelerator for `device_type`.
+
+    `torch.xpu`/`torch.cuda` may not exist on a build without that backend
+    compiled in, so a plain getattr can return None -- probe defensively.
+    """
+    if device_type == "cpu":
+        return True
+    module = getattr(torch, device_type, None)
+    checker = getattr(module, "is_available", None) if module is not None else None
+    if checker is None:
+        return False
+    try:
+        return bool(checker())
+    except Exception:
+        return False
+
+
+def _collective_device_verified(backend, what, on_mismatch="cpu"):
+    """Device a collective on `backend` must run on, verified usable.
+
+    `on_mismatch` chooses what happens when the backend's accelerator is not
+    available to this process: "cpu" silently gives back CPU (advisory paths
+    only), "raise" raises (required collectives, where a silent CPU tensor
+    would fail the collective for a misleading reason).
+    """
+    device = _collective_device(backend) or "cpu"
+    if _device_available(device):
+        return device
+    if on_mismatch == "cpu":
+        return "cpu"
+    raise RuntimeError(
+        f"backend {backend!r} requires {device} collectives but torch.{device} "
+        f"is unavailable for {what}"
+    )
+
 _DLIO_PROFILER_EXIST = True
 _DFTRACER_EXIST = True
 
@@ -191,7 +256,6 @@ def wait_for_index_files(
     *,
     local_failed=False,
     local_builds=False,
-    flag_timeout=30.0,
 ):
     """Block until every path exists and is a fully-written .npy, or raise.
 
@@ -206,24 +270,23 @@ def wait_for_index_files(
     `local_builds` says THIS rank took the build/write path; `local_failed`
     says its writes raised, so `local_failed` implies `local_builds`. Both
     are shared with the other ranks through ONE non-blocking world-group
-    all-reduce, polled with a timeout while the files are awaited. The
-    collective is strictly advisory: the file poll is the real wait, so a
-    slow or broken backend degrades to plain poll-until-timeout instead of
-    hanging here, and a file that lands always wins. If the all-reduce
-    errors or does not complete within `flag_timeout` seconds, this falls
-    back to poll-until-timeout with no failure propagation.
+    all-reduce, launched up front and kept alive for the whole wait -- it is
+    NOT abandoned on a timer. Its only jobs are (a) let every rank fail fast
+    with the real cause when every rank that took the build branch failed,
+    and (b) learn early that a healthy peer's publish may be on its way. The
+    file poll stays the real wait: the collective never blocks the loop, and
+    a file that lands always wins. If it errors while in flight, polling
+    continues on its own and the outcome degrades to plain poll-until-timeout
+    with no failure propagation -- never worse than the naive version.
 
-    With the shared counts, once they are known the outcome is decided on
-    every rank alike, so nobody waits on files nobody will write:
+    The wait therefore ends in exactly one of three ways:
 
-    * failed == builds > 0 (every builder reported failure) -> fail fast
-      with RuntimeError, on all ranks including pure waiters;
-    * builds > failed (at least one builder reported no error) -> keep
-      polling; a complete file that lands wins, and absence until `timeout`
-      raises TimeoutError. A peer's late publish therefore always beats a
-      sibling's local write error;
-    * builds == 0 (nobody took the build branch) -> plain poll until
-      `timeout`, then TimeoutError.
+    * every path is complete -> return;
+    * the advisory all-reduce reports builds > 0 and failed == builds on
+      every rank (so no rank can succeed) -> RuntimeError, raised on all
+      ranks alike;
+    * `timeout` elapses with no complete file -> RuntimeError if the peer
+      status we learned points at a failed builder, else TimeoutError.
     """
     timeout = _INDEX_WAIT_TIMEOUT if timeout is None else timeout
     files = [p if str(p).endswith(".npy") else str(p) + ".npy" for p in paths]
@@ -234,26 +297,34 @@ def wait_for_index_files(
     distributed = torch.distributed.is_available() and torch.distributed.is_initialized()
 
     # Advisory, non-blocking all-reduce: the file poll below is the real
-    # wait, so a slow or broken collective never hangs this call; it only
-    # decides whether we may fail fast when nobody is coming to publish.
+    # wait, so a slow or broken collective never hangs this call. Unlike a
+    # timed-out work handle, a live one is never "abandoned": every rank that
+    # enters this function posts the same collective over the same world
+    # group, so it completes as soon as the slowest participant reaches this
+    # same point. The CUDA/XPU kernel is enqueued on the current stream, so
+    # peers that are merely slow to finish writing still all-reduce with
+    # this launch; only a rank that never reaches the wait would stall it,
+    # and that is the mismatch deadlock we are explicitly avoiding by never
+    # blocking here.
     flag = None
     work = None
     if distributed:
         try:
             backend = torch.distributed.get_backend()
-            device = {"nccl": "cuda", "xpu": "xpu"}.get(backend, "cpu")
+            device_type = _collective_device_verified(backend, "the failure-flag all-reduce")
             flag = torch.tensor(
                 [int(local_failed), int(local_builds)],
                 dtype=torch.int32,
-                device=device,
+                device=device_type,
             )
             work = torch.distributed.all_reduce(
                 flag, op=torch.distributed.ReduceOp.SUM, async_op=True
             )
         except Exception as exc:  # advisory only: fall back to plain polling
             logger.warning(
-                f"wait_for_index_files: could not start failure-flag all-reduce ({exc!r}); "
-                "falling back to polling without writer-failure propagation"
+                "wait_for_index_files: could not start failure-flag all-reduce (%r); "
+                "falling back to polling without writer-failure propagation",
+                exc,
             )
             flag = None
             work = None
@@ -267,18 +338,19 @@ def wait_for_index_files(
         if complete():
             return
         if work is not None:
-            # Resolve the advisory all-reduce once it is ready, or give up on
-            # it after flag_timeout seconds (peers still poll on files).
-            if work.is_completed():
-                failed, builds = int(flag[0].item()), int(flag[1].item())
-                work = None
-            elif elapsed >= flag_timeout:
+            try:
+                done = work.is_completed()
+            except Exception as exc:
                 logger.warning(
-                    "wait_for_index_files: failure-flag all-reduce did not "
-                    "complete within %.0fs; polling files without it",
-                    flag_timeout,
+                    "wait_for_index_files: failure-flag all-reduce failed in flight (%r); "
+                    "continuing to poll without it",
+                    exc,
                 )
                 work = None
+            else:
+                if done:
+                    failed, builds = int(flag[0].item()), int(flag[1].item())
+                    work = None
         if builds is not None and builds > 0 and failed >= builds:
             # Every rank that tried to build reported failure; no complete
             # file is coming.

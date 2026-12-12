@@ -196,3 +196,27 @@ def test_wait_uses_monotonic_clock(tmp_path, monkeypatch):
     monkeypatch.setattr(utils, "time", fake)
     with pytest.raises(TimeoutError):
         wait_for_index_files([str(tmp_path / "absent.npy")], timeout=60.0, poll=0.01)
+
+
+def test_collective_device_mapping():
+    """The advisory all-reduce must place its tensor where the backend can run it."""
+    import blendcorpus.utils as utils
+
+    assert utils._collective_device("nccl") == "cuda"
+    assert utils._collective_device("xccl") == "xpu"
+    assert utils._collective_device("ccl") == "xpu"
+    assert utils._collective_device("xpu") == "xpu"
+    assert utils._collective_device("gloo") == "cpu"
+    assert utils._collective_device("NCCL") == "cuda"
+    assert utils._collective_device(None) is None
+    assert utils._collective_device("mpi") is None
+
+
+def test_collective_device_verified_raises_for_missing_accelerator(monkeypatch):
+    import blendcorpus.utils as utils
+
+    monkeypatch.setattr(utils, "_device_available", lambda device: False)
+    with pytest.raises(RuntimeError):
+        utils._collective_device_verified("nccl", "test collective", on_mismatch="raise")
+    # Advisory path degrades to CPU instead of raising.
+    assert utils._collective_device_verified("nccl", "test collective", on_mismatch="cpu") == "cpu"
