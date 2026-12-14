@@ -256,6 +256,7 @@ def wait_for_index_files(
     *,
     local_failed=False,
     local_builds=False,
+    propagate_failure=False,
 ):
     """Block until every path exists and is a fully-written .npy, or raise.
 
@@ -268,16 +269,29 @@ def wait_for_index_files(
     _build_index_mappings).
 
     `local_builds` says THIS rank took the build/write path; `local_failed`
-    says its writes raised, so `local_failed` implies `local_builds`. Both
-    are shared with the other ranks through ONE non-blocking world-group
-    all-reduce, launched up front and kept alive for the whole wait -- it is
-    NOT abandoned on a timer. Its only jobs are (a) let every rank fail fast
-    with the real cause when every rank that took the build branch failed,
-    and (b) learn early that a healthy peer's publish may be on its way. The
-    file poll stays the real wait: the collective never blocks the loop, and
-    a file that lands always wins. If it errors while in flight, polling
-    continues on its own and the outcome degrades to plain poll-until-timeout
-    with no failure propagation -- never worse than the naive version.
+    says its writes raised, so `local_failed` implies `local_builds`.
+
+    `propagate_failure` opts into sharing those two flags through ONE
+    non-blocking world-group all-reduce. It is OFF by default because the
+    all-reduce is only safe where every rank enters this function the same
+    number of times. Callers reached a data-dependent number of times --
+    `_build_index_mappings` is called per corpus x per split and lazily from
+    `BuildCorpusDataset.__getitem__`, so ranks reach it different numbers of
+    times -- MUST leave it off; a collective there is a participation
+    mismatch and hangs (observed at 744 ranks on the TP=4 80B config).
+    Uniform, all-rank call sites may turn it on: the collective is launched
+    up front and kept alive for the whole wait -- it is NOT abandoned on a
+    timer -- and its only jobs are (a) let every rank fail fast with the real
+    cause when every rank that took the build branch failed, and (b) learn
+    early that a healthy peer's publish may be on its way. The file poll
+    stays the real wait: the collective never blocks the loop, and a file
+    that lands always wins. If it errors while in flight, polling continues
+    on its own and the outcome degrades to plain poll-until-timeout with no
+    failure propagation -- never worse than the naive version.
+
+    With `propagate_failure=False` in a distributed job this is a pure
+    file poll: `local_failed`/`local_builds` are ignored, since a single
+    rank's failure says nothing about whether a peer will publish.
 
     The wait therefore ends in exactly one of three ways:
 
@@ -308,7 +322,7 @@ def wait_for_index_files(
     # blocking here.
     flag = None
     work = None
-    if distributed:
+    if propagate_failure and distributed:
         try:
             backend = torch.distributed.get_backend()
             device_type = _collective_device_verified(backend, "the failure-flag all-reduce")
@@ -333,7 +347,15 @@ def wait_for_index_files(
     start = time.monotonic()
     builds = failed = None  # None until the all-reduce completes
     if not distributed:
+        # No peers: this rank's build status is the whole picture, so a
+        # local failure means nobody can publish and the wait should fail
+        # fast (or a successful local build means no propagation is needed).
         failed, builds = int(local_failed), int(local_builds)
+    elif not propagate_failure:
+        # Pure polling: a local build failure must not abort the wait, since
+        # another rank may independently build the same cache entry and
+        # publish a complete file.
+        builds = failed = None
     while (elapsed := time.monotonic() - start) <= timeout:
         if complete():
             return

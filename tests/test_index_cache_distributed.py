@@ -2,8 +2,14 @@
 
 These exercise wait_for_index_files under a real 2-process gloo group to
 cover the cases the single-process tests cannot: rank 0 failing while
-other ranks wait, and the delayed-peer-success interleaving. They need
-torch with the gloo backend, but no GPUs.
+other ranks wait, the delayed-peer-success interleaving, and the
+data-dependent call-count regression. They need torch with the gloo
+backend, but no GPUs.
+
+The propagation scenarios pass `propagate_failure=True` explicitly: the
+all-reduce is only safe where every rank enters the wait the same number
+of times, which is the caller's obligation. `test_data_dependent_call_count_does_not_deadlock`
+covers the default (pure poll) path, where call counts may differ.
 
 Run: pytest tests/test_index_cache_distributed.py
 """
@@ -25,7 +31,7 @@ def _scenario_all_builders_failed(rank, target, marker):
     try:
         wait_for_index_files(
             [target], timeout=30.0, poll=0.05,
-            local_failed=True, local_builds=True,
+            local_failed=True, local_builds=True, propagate_failure=True,
         )
         outcome = "no-raise"
     except RuntimeError:
@@ -42,12 +48,12 @@ def _scenario_sole_writer_fails(rank, target, marker):
         if rank == 0:
             wait_for_index_files(
                 [target], timeout=30.0, poll=0.05,
-                local_failed=True, local_builds=True,
+                local_failed=True, local_builds=True, propagate_failure=True,
             )
         else:
             wait_for_index_files(
                 [target], timeout=30.0, poll=0.05,
-                local_failed=False, local_builds=False,
+                local_failed=False, local_builds=False, propagate_failure=True,
             )
         outcome = "no-raise"
     except RuntimeError:
@@ -64,14 +70,14 @@ def _scenario_slow_peer_publish(rank, target, marker):
         atomic_np_save(target, np.arange(100, dtype=np.int64))
         wait_for_index_files(
             [target], timeout=30.0, poll=0.05,
-            local_failed=False, local_builds=True,
+            local_failed=False, local_builds=True, propagate_failure=True,
         )
         _report(marker, rank, "ok")
         return
     try:
         wait_for_index_files(
             [target], timeout=30.0, poll=0.05,
-            local_failed=True, local_builds=True,
+            local_failed=True, local_builds=True, propagate_failure=True,
         )
         outcome = "ok"
     except RuntimeError:
@@ -89,12 +95,12 @@ def _scenario_mixed_builder_success_and_failure(rank, target, marker):
             atomic_np_save(target, np.arange(100, dtype=np.int64))
             wait_for_index_files(
                 [target], timeout=30.0, poll=0.05,
-                local_failed=False, local_builds=True,
+                local_failed=False, local_builds=True, propagate_failure=True,
             )
         else:
             wait_for_index_files(
                 [target], timeout=30.0, poll=0.05,
-                local_failed=True, local_builds=True,
+                local_failed=True, local_builds=True, propagate_failure=True,
             )
         outcome = "ok"
     except RuntimeError:
@@ -107,11 +113,37 @@ def _scenario_no_builder_times_out(rank, target, marker):
     try:
         wait_for_index_files(
             [target], timeout=2.0, poll=0.05,
-            local_failed=False, local_builds=False,
+            local_failed=False, local_builds=False, propagate_failure=True,
         )
         outcome = "ok"
     except TimeoutError:
         outcome = "timeout"
+    _report(marker, rank, outcome)
+
+
+def _scenario_data_dependent_call_count(rank, target, marker):
+    # Regression for the 744-rank TP=4 deadlock.
+    #
+    # `_build_index_mappings` is reached a data-dependent number of times per
+    # rank (per corpus x per split, and lazily from __getitem__), so rank 1
+    # may never enter the wait that rank 0 enters. With the default
+    # (propagate_failure=False) the wait is a pure file poll, so rank 0
+    # simply waits for rank 1's independent publish. With an all-reduce in
+    # this path the two ranks would post mismatched collectives and hang.
+    if rank == 1:
+        time.sleep(1.0)
+        atomic_np_save(target, np.arange(100, dtype=np.int64))
+        _report(marker, rank, "published")
+        return
+    start = time.monotonic()
+    try:
+        wait_for_index_files(
+            [target], timeout=20.0, poll=0.05,
+            local_failed=True, local_builds=True,
+        )
+        outcome = f"ok after {time.monotonic() - start:.2f}s"
+    except (RuntimeError, TimeoutError):
+        outcome = "raised"
     _report(marker, rank, outcome)
 
 
@@ -121,6 +153,7 @@ _SCENARIOS = {
     "slow_peer_publish": _scenario_slow_peer_publish,
     "mixed_builder_success_and_failure": _scenario_mixed_builder_success_and_failure,
     "no_builder_times_out": _scenario_no_builder_times_out,
+    "data_dependent_call_count": _scenario_data_dependent_call_count,
 }
 
 
@@ -193,3 +226,16 @@ def test_no_builder_anywhere_times_out(tmp_path):
     target = str(tmp_path / "missing.npy")
     marker = _spawn(tmp_path, "no_builder_times_out", target)
     assert _read_marker(marker) == ["timeout", "timeout"]
+
+
+def test_data_dependent_call_count_does_not_deadlock(tmp_path):
+    # The 744-rank TP=4 deadlock: rank 0 enters the wait, rank 1 never does.
+    # Default (pure-poll) behavior must let rank 0 consume rank 1's publish.
+    target = str(tmp_path / "idx.npy")
+    marker = _spawn(tmp_path, "data_dependent_call_count", target)
+    rank0, rank1 = _read_marker(marker)
+    assert rank1 == "published"
+    assert rank0.startswith("ok after ")
+    # The wait must have ended via the file, not a collective: ~1s, not the
+    # 20s timeout and not a hang.
+    assert float(rank0.split("after ")[1].rstrip("s")) < 10.0

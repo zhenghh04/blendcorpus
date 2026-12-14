@@ -288,10 +288,17 @@ class BuildCorpusDataset(torch.utils.data.Dataset):
                 # single advisory all-reduce (shared by every rank here)
                 # propagates rank 0's write failure so the waiters fail fast
                 # with the real cause instead of polling out the timeout.
+                # Safe to propagate here: build_corpus_datasets constructs
+                # this BuildCorpusDataset for every corpus on every rank, so
+                # every rank enters this call the same number of times (once
+                # per corpus per split). That is the uniformity the advisory
+                # all-reduce requires; _build_index_mappings has no such
+                # guarantee and stays a pure poll.
                 wait_for_index_files(
                     [index_path, sample_index_path],
                     local_failed=not cache_success,
                     local_builds=(torch.distributed.get_rank() == 0 and not cache_hit),
+                    propagate_failure=True,
                 )
                 start_time = time.perf_counter()
                 logger.info(
@@ -1043,7 +1050,6 @@ def _build_index_mappings(
             build_indices = False
             break
     data_cache_dir = os.path.dirname(idx_path["desc"])
-    data_cache_success = True
 
     # Build the indexed mapping if not exist.
     if build_indices:
@@ -1166,7 +1172,6 @@ def _build_index_mappings(
                 "ensure you have write access to this directory or specify one that you do have"
             )
             print("write access to.")
-            data_cache_success = False
 
     # Build-then-load race fix (deadlock-free). This function is called
     # per-corpus x per-split via build_dataset, and whether a rank takes the
@@ -1189,15 +1194,15 @@ def _build_index_mappings(
     # their barriers (they sit next to pre-existing all-rank subgroup
     # barriers and are reached uniformly).
     #
-    # local_failed/local_builds say which side of the build branch this rank
-    # took. The wait helper shares both with the world through one advisory
-    # all-reduce: if every rank that took the build branch failed, all ranks
-    # fail fast instead of polling out the full timeout; a peer that
-    # published a complete cache still wins.
+    # No failure propagation here. This function is reached a data-dependent
+    # number of times per rank -- per corpus x per split, and lazily from
+    # BuildCorpusDataset.__getitem__ -- so ranks do not all enter this call
+    # the same number of times. An all-reduce here is a participation
+    # mismatch and deadlocks (observed at 744 ranks on the TP=4 80B config).
+    # The atomic writes above mean a peer that publishes a complete cache
+    # still wins, and the poll below is the real wait.
     wait_for_index_files(
         [idx_path["doc"], idx_path["sample"], idx_path["shuffle"]],
-        local_failed=not data_cache_success,
-        local_builds=build_indices,
     )
 
     # Load mappings.

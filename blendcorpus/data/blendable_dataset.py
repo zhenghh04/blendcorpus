@@ -133,10 +133,14 @@ class BlendableDataset(torch.utils.data.Dataset):
             # and published nothing, every rank raises the real error
             # instead of a late FileNotFoundError or a silent 30-minute
             # poll.
+            # Safe to propagate here: this constructor runs on every rank
+            # for every train/valid/test split, so all ranks enter this call
+            # the same number of times.
             wait_for_index_files(
                 [index_path, sample_index_path],
                 local_failed=not cache_success,
                 local_builds=(torch.distributed.get_rank() == 0 and not cache_hit),
+                propagate_failure=True,
             )
             torch.distributed.barrier(group=mpu.get_data_parallel_group())
             torch.distributed.barrier(group=mpu.get_pipeline_model_parallel_group())

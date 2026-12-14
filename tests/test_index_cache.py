@@ -132,6 +132,38 @@ def test_peer_success_is_used_when_local_write_failed(tmp_path):
     assert time.monotonic() - start < 1.0
 
 
+def test_default_is_pure_poll_even_when_local_build_failed(tmp_path):
+    """In a distributed job the default must not use local flags.
+
+    `_build_index_mappings` is reached a data-dependent number of times per
+    rank, so it calls wait_for_index_files with propagate_failure=False.
+    A local build failure must NOT abort the wait there: another rank may
+    independently build the same cache entry and publish a complete file.
+    The distributed regression is in test_index_cache_distributed.py; this
+    checks the single-process contract stays fail-fast (no peers exist).
+    """
+    missing = tmp_path / "never.npy"
+    start = time.monotonic()
+    with pytest.raises(RuntimeError, match="never.npy"):
+        wait_for_index_files(
+            [str(missing)], timeout=999, poll=0.05,
+            local_failed=True, local_builds=True,
+        )
+    assert time.monotonic() - start < 1.0
+
+
+def test_propagate_failure_opt_in_still_fails_fast(tmp_path):
+    # The opt-in path must still raise immediately for a failed builder.
+    missing = tmp_path / "never.npy"
+    start = time.monotonic()
+    with pytest.raises(RuntimeError, match="never.npy"):
+        wait_for_index_files(
+            [str(missing)], timeout=999, poll=0.05,
+            local_failed=True, local_builds=True, propagate_failure=True,
+        )
+    assert time.monotonic() - start < 1.0
+
+
 def test_absent_file_times_out(tmp_path):
     start = time.monotonic()
     with pytest.raises(TimeoutError):
