@@ -24,4 +24,7 @@ jobs:
         run: pip install -e . pytest
 
       - name: Run tests
-        run: python -m pytest tests/ -q
+        # test_dataloader.py is a legacy standalone MPI training script, not
+        # a pytest test (it initializes torch/MPI at import time), so it is
+        # excluded from collection.
+        run: python -m pytest tests/ -q --ignore=tests/test_dataloader.py
