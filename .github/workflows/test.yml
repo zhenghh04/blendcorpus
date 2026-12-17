@@ -1,0 +1,30 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU torch
+        run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+      - name: Install package and test deps
+        run: pip install -e . pytest
+
+      - name: Run tests
+        # test_dataloader.py is a legacy standalone MPI training script, not
+        # a pytest test (it initializes torch/MPI at import time), so it is
+        # excluded from collection.
+        run: python -m pytest tests/ -q --ignore=tests/test_dataloader.py
