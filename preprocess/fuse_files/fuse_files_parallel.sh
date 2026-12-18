@@ -92,6 +92,13 @@ find_json_inputs() {
   \) -printf '%p\t%s\n' | sort -V
 }
 
+find_subfolder_inputs() {
+  # These flows also merge Parquet; *.json* covers every JSON/JSONL suffix.
+  local root="$1"
+  find "$root" -type f \( -name '*.json*' -o -name '*.parquet' \) \
+    -printf '%p\t%s\n' | sort -V
+}
+
 decompress_stream() {
   # Decompress each input (paths on stdin) to stdout.
   # Insert a single "\n" *only if* the previous file's last byte wasn't a newline.
@@ -119,12 +126,14 @@ decompress_stream() {
     # shellcheck disable=SC2069
     "${cmd[@]}" \
       | tee >(tail -c 1 > "$_tmp")
-    last_char="$(cat "$_tmp" 2>/dev/null || true; printf x)"
-    # Command substitution strips trailing newlines; the sentinel preserves them.
-    last_char="${last_char%x}"
+    if [[ -s "$_tmp" ]]; then
+      # Command substitution strips trailing newlines; the sentinel preserves one.
+      last_char="$(cat "$_tmp" 2>/dev/null || true; printf x)"
+      last_char="${last_char%x}"
+      first=0
+    fi
     rm -f "$_tmp"
 
-    first=0
   done
 }
 
@@ -167,8 +176,7 @@ count_only_subfolders() {
     local subdir="$ROOT/$sub"
     local tsv
     tsv="$(mktemp)"
-    find "$subdir" -type f \( -name '*.jsonl.zstd' -o -name '*.json.gz' -o -name '*.parquet' -o -name '*.json*' \) \
-      -printf '%p\t%s\n' | sort -V > "$tsv"
+    find_subfolder_inputs "$subdir" > "$tsv"
 
     local nfiles
     nfiles=$(wc -l < "$tsv" | tr -d '[:space:]')
@@ -252,8 +260,7 @@ process_all_subfolders_distributed() {
     mkdir -p "$outdir"
 
     local tsv="$outdir/files_and_sizes.tsv"
-    find "$subdir" -type f \( -name '*.jsonl.zstd' -o -name '*.json.gz' -o -name "*.parquet" -o -name '*.json*' \) \
-        -printf '%p\t%s\n' | sort -V > "$tsv"
+    find_subfolder_inputs "$subdir" > "$tsv"
     if [[ ! -s "$tsv" ]]; then
 	print_rank_0 "  [rank $RANK] $sub: no matching files"; continue
     fi
@@ -372,8 +379,7 @@ process_all_global() {
 
   echo "[rank $RANK] global: building file list under '$ROOT'"
   local tsv="$outdir/files_and_sizes_global.tsv"
-  find "$ROOT" -type f \( -name '*.jsonl.zstd' -o -name '*.json.gz' -o -name '*.jsonl.gz' \) \
-      -printf '%p\t%s\n' | sort -V > "$tsv"
+  find_json_inputs "$ROOT" > "$tsv"
   if [[ ! -s "$tsv" ]]; then
     echo "  [rank $RANK] global: no matching files"
     return

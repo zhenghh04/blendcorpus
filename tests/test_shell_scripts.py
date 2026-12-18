@@ -173,6 +173,25 @@ class ShellScriptRegressionTest(unittest.TestCase):
             [json.loads(line) for line in contents.splitlines()], documents
         )
 
+    def test_flat_fusion_ignores_empty_shards_for_record_separation(self):
+        inputs = self.work / "inputs"
+        inputs.mkdir()
+        documents = [{"text": "one"}, {"text": "two"}]
+        self._write_jsonl_gzip(inputs / "a.jsonl.gz", [])
+        self._write_jsonl_gzip(inputs / "b.jsonl.gz", documents[:1])
+        self._write_jsonl_gzip(inputs / "c.jsonl.gz", [])
+        self._write_jsonl_gzip(inputs / "d.jsonl.gz", documents[1:])
+        self._write_jsonl_gzip(inputs / "e.jsonl.gz", [])
+        output = self.work / "fused"
+
+        self._run([FUSION_SCRIPT, "--input-dir", inputs, "--output-dir", output])
+
+        fused = output / "fused_0001_of_0001.jsonl.zstd"
+        contents = self._run(["zstdcat", fused]).stdout
+        self.assertEqual(
+            [json.loads(line) for line in contents.splitlines()], documents
+        )
+
     def test_count_only_accepts_jsonl_zst(self):
         inputs = self.work / "inputs"
         inputs.mkdir()
