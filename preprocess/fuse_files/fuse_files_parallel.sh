@@ -177,7 +177,7 @@ count_only_subfolders() {
 count_only_flat() {
   local tsv
   tsv="$(mktemp)"
-  find "$ROOT" -type f \( -name '*.jsonl.zstd' -o -name '*.json.gz' \) \
+  find "$ROOT" -type f \( -name '*.jsonl.zstd' -o -name '*.json.gz' -o -name '*.jsonl.gz' \) \
     -printf '%p\t%s\n' | sort -V > "$tsv"
 
   local nfiles
@@ -357,7 +357,7 @@ process_all_global() {
 
   echo "[rank $RANK] global: building file list under '$ROOT'"
   local tsv="$outdir/files_and_sizes_global.tsv"
-  find "$ROOT" -type f \( -name '*.jsonl.zstd' -o -name '*.json.gz' \) \
+  find "$ROOT" -type f \( -name '*.jsonl.zstd' -o -name '*.json.gz' -o -name '*.jsonl.gz' \) \
       -printf '%p\t%s\n' | sort -V > "$tsv"
   if [[ ! -s "$tsv" ]]; then
     echo "  [rank $RANK] global: no matching files"
@@ -424,7 +424,7 @@ process_subfolder_single() {
   mkdir -p "$outdir"
 
   local tsv="$outdir/files_and_sizes.tsv"
-  find "$subdir" -type f \( -name '*.jsonl.zstd' -o -name '*.json.gz' \) \
+  find "$subdir" -type f \( -name '*.jsonl.zstd' -o -name '*.json.gz' -o -name '*.jsonl.gz' \) \
       -printf '%p\t%s\n' | sort -V > "$tsv"
   if [[ ! -s "$tsv" ]]; then
     echo "  [rank $RANK] $subname: no matching files"
@@ -464,7 +464,7 @@ process_folder_distributed() {
 
   echo "[rank $RANK] dclm: building global list"
   local tsv="$outdir/files_and_sizes_$RANK.tsv"
-  find "$subdir" -type f \( -name '*.jsonl.zstd' -o -name '*.json.gz' \) \
+  find "$subdir" -type f \( -name '*.jsonl.zstd' -o -name '*.json.gz' -o -name '*.jsonl.gz' \) \
       -printf '%p\t%s\n' | sort -V > "$tsv"
   if [[ ! -s "$tsv" ]]; then
     echo "  [rank $RANK] dclm: no matching files"

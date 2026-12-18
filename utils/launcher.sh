@@ -30,4 +30,4 @@ fi
 export RANK=${RANK:-${SLURM_PROCID:-${PMI_RANK:-0}}}
 export LOCAL_RANK=${LOCAL_RANK:-${SLURM_LOCALID:-0}}
 echo "I am $RANK of $WORLD_SIZE"
-$@
+"$@"

@@ -1,0 +1,205 @@
+"""Regression tests for BlendCorpus shell entry points.
+
+These tests use only the Python standard library and lightweight command stubs;
+they do not import the training stack or require MPI.
+"""
+
+import gzip
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FUSION_SCRIPT = REPO_ROOT / "preprocess/fuse_files/fuse_files_parallel.sh"
+TOKENIZATION_SCRIPT = REPO_ROOT / "preprocess/tokenization/tokenization.sh"
+LAUNCHER_SCRIPT = REPO_ROOT / "utils/launcher.sh"
+
+
+class ShellScriptRegressionTest(unittest.TestCase):
+    def setUp(self):
+        self._temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self._temporary_directory.cleanup)
+        self.work = Path(self._temporary_directory.name)
+        self.bin = self.work / "bin"
+        self.bin.mkdir()
+        self._write_executable("barrier.sh", "#!/usr/bin/env bash\nexit 0\n")
+
+    def _write_executable(self, name, contents):
+        path = self.bin / name
+        path.write_text(contents, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def _environment(self):
+        env = os.environ.copy()
+        env["PATH"] = f"{self.bin}{os.pathsep}{env['PATH']}"
+        env["RANK"] = "0"
+        env["WORLD_SIZE"] = "1"
+        for name in (
+            "PMIX_LOCAL_RANK",
+            "PMIX_RANK",
+            "PALS_LOCAL_RANKID",
+            "PALS_RANKID",
+            "PBS_NODEFILE",
+            "PALS_LOCAL_SIZE",
+            "SLURM_NTASKS",
+            "PMI_SIZE",
+        ):
+            env.pop(name, None)
+        return env
+
+    def _run(self, command, **kwargs):
+        result = subprocess.run(
+            [str(part) for part in command],
+            cwd=self.work,
+            env=self._environment(),
+            text=True,
+            capture_output=True,
+            timeout=30,
+            **kwargs,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            msg=f"command failed: {command}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}",
+        )
+        return result
+
+    def _write_jsonl_gzip(self, path, documents):
+        with gzip.open(path, "wt", encoding="utf-8") as stream:
+            for document in documents:
+                stream.write(json.dumps(document) + "\n")
+
+    def test_count_only_discovers_jsonl_gzip(self):
+        inputs = self.work / "inputs"
+        inputs.mkdir()
+        self._write_jsonl_gzip(inputs / "books.jsonl.gz", [{"text": "one"}])
+
+        result = self._run([FUSION_SCRIPT, "--input-dir", inputs, "--dry-run"])
+
+        self.assertIn("files=1 predicted_fused_total=1", result.stdout)
+
+    @unittest.skipUnless(
+        shutil.which("zstd") and shutil.which("zstdcat"),
+        "flat fusion requires zstd and zstdcat",
+    )
+    def test_flat_fusion_reads_jsonl_gzip(self):
+        inputs = self.work / "inputs"
+        inputs.mkdir()
+        documents = [{"text": "one"}, {"text": "two\nlines"}]
+        self._write_jsonl_gzip(inputs / "books.jsonl.gz", documents)
+        output = self.work / "fused"
+
+        self._run([FUSION_SCRIPT, "--input-dir", inputs, "--output-dir", output])
+
+        fused = output / "fused_0001_of_0001.jsonl.zstd"
+        self.assertTrue(fused.is_file(), f"missing fused output: {fused}")
+        contents = subprocess.check_output(
+            ["zstdcat", str(fused)], text=True, timeout=30
+        )
+        self.assertEqual(
+            [json.loads(line) for line in contents.splitlines()], documents
+        )
+
+    def test_tokenization_forwards_gpt2_vocabulary_and_merges(self):
+        self._write_executable(
+            "preprocess_data",
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$CAPTURE_FILE\"\n",
+        )
+        inputs = self.work / "inputs"
+        inputs.mkdir()
+        (inputs / "books.jsonl").write_text('{"text": "one"}\n', encoding="utf-8")
+        tokenizer = self.work / "tokenizer files"
+        tokenizer.mkdir()
+        vocab = tokenizer / "vocab.json"
+        merges = tokenizer / "merges.txt"
+        vocab.write_text("{}\n", encoding="utf-8")
+        merges.write_text("#version: 0.2\n", encoding="utf-8")
+        output = self.work / "tokenized"
+        capture = self.work / "arguments.txt"
+        os.environ["CAPTURE_FILE"] = str(capture)
+        self.addCleanup(os.environ.pop, "CAPTURE_FILE", None)
+
+        self._run(
+            [
+                TOKENIZATION_SCRIPT,
+                "--input-dir",
+                inputs,
+                "--output-dir",
+                output,
+                "--num-workers",
+                "2",
+                "--tokenizer-type",
+                "GPT2BPETokenizer",
+                "--tokenizer-model",
+                "",
+                "--vocab-file",
+                vocab,
+                "--merge-file",
+                merges,
+                "--append-eod",
+                "--seq-length",
+                "128",
+            ]
+        )
+
+        arguments = capture.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            arguments,
+            [
+                "--input",
+                str(inputs / "books.jsonl"),
+                "--json-keys",
+                "text",
+                "--text-column",
+                "text",
+                "--tokenizer-type",
+                "GPT2BPETokenizer",
+                "--tokenizer-model",
+                "",
+                "--vocab-file",
+                str(vocab),
+                "--merge-file",
+                str(merges),
+                "--output-prefix",
+                f"{output}/./books",
+                "--workers",
+                "2",
+                "--append-eod",
+                "--seq-length",
+                "128",
+            ],
+        )
+
+    def test_launcher_preserves_empty_arguments_and_spaces(self):
+        vocab = self.work / "path with spaces" / "vocab.json"
+        code = "import json, sys; print(json.dumps(sys.argv[1:]))"
+
+        result = self._run(
+            [
+                LAUNCHER_SCRIPT,
+                sys.executable,
+                "-c",
+                code,
+                "",
+                "--vocab-file",
+                vocab,
+                "--merge-file",
+                "merges.txt",
+            ]
+        )
+
+        self.assertEqual(
+            json.loads(result.stdout.splitlines()[-1]),
+            ["", "--vocab-file", str(vocab), "--merge-file", "merges.txt"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
