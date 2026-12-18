@@ -8,6 +8,7 @@ import gzip
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -173,6 +174,31 @@ class ShellScriptRegressionTest(unittest.TestCase):
             [json.loads(line) for line in contents.splitlines()], documents
         )
 
+    def test_flat_fusion_waits_for_last_byte_capture(self):
+        real_tail = shutil.which("tail")
+        self.assertIsNotNone(real_tail)
+        self._write_executable(
+            "tail",
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "sleep 0.25\n"
+            f"exec {shlex.quote(real_tail)} \"$@\"\n",
+        )
+        inputs = self.work / "inputs"
+        inputs.mkdir()
+        documents = [{"text": "one"}, {"text": "two"}]
+        (inputs / "a.jsonl").write_text(json.dumps(documents[0]), encoding="utf-8")
+        (inputs / "b.jsonl").write_text(json.dumps(documents[1]), encoding="utf-8")
+        output = self.work / "fused"
+
+        self._run([FUSION_SCRIPT, "--input-dir", inputs, "--output-dir", output])
+
+        fused = output / "fused_0001_of_0001.jsonl.zstd"
+        contents = self._run(["zstdcat", fused]).stdout
+        self.assertEqual(
+            [json.loads(line) for line in contents.splitlines()], documents
+        )
+
     def test_flat_fusion_ignores_empty_shards_for_record_separation(self):
         inputs = self.work / "inputs"
         inputs.mkdir()
@@ -245,38 +271,28 @@ class ShellScriptRegressionTest(unittest.TestCase):
         merges.write_text("#version: 0.2\n", encoding="utf-8")
         output = self.work / "tokenized"
         capture = self.work / "arguments.txt"
-        missing = object()
-        previous_capture_file = os.environ.get("CAPTURE_FILE", missing)
 
-        def restore_capture_file():
-            if previous_capture_file is missing:
-                os.environ.pop("CAPTURE_FILE", None)
-            else:
-                os.environ["CAPTURE_FILE"] = previous_capture_file
-
-        os.environ["CAPTURE_FILE"] = str(capture)
-        self.addCleanup(restore_capture_file)
-
-        self._run(
-            [
-                TOKENIZATION_SCRIPT,
-                "--input-dir",
-                inputs,
-                "--output-dir",
-                output,
-                "--num-workers",
-                "2",
-                "--tokenizer-type",
-                "GPT2BPETokenizer",
-                "--vocab-file",
-                vocab,
-                "--merge-file",
-                merges,
-                "--append-eod",
-                "--seq-length",
-                "128",
-            ]
-        )
+        with mock.patch.dict(os.environ, {"CAPTURE_FILE": str(capture)}):
+            self._run(
+                [
+                    TOKENIZATION_SCRIPT,
+                    "--input-dir",
+                    inputs,
+                    "--output-dir",
+                    output,
+                    "--num-workers",
+                    "2",
+                    "--tokenizer-type",
+                    "GPT2BPETokenizer",
+                    "--vocab-file",
+                    vocab,
+                    "--merge-file",
+                    merges,
+                    "--append-eod",
+                    "--seq-length",
+                    "128",
+                ]
+            )
 
         self.assertTrue((output / "books_text_document.idx").is_file())
         arguments = capture.read_text(encoding="utf-8").splitlines()
@@ -306,7 +322,6 @@ class ShellScriptRegressionTest(unittest.TestCase):
                 "128",
             ],
         )
-        restore_capture_file()
         self.assertEqual(os.environ["CAPTURE_FILE"], "ambient capture")
 
     def test_launcher_preserves_empty_arguments_and_spaces(self):

@@ -120,26 +120,31 @@ decompress_stream() {
       printf '\n'
     fi
 
-    # Stream once, but capture the last byte via process substitution so we
-    # don't have to decompress twice.
-    local _tmp; _tmp="$(mktemp)"
-    # shellcheck disable=SC2069
+    # Stream once through a private FIFO and wait for tail before reading its
+    # capture; anonymous process substitution would still be asynchronous here.
+    local _capture_dir; _capture_dir="$(mktemp -d)"
+    local _tmp="$_capture_dir/last_byte"
+    mkfifo "$_capture_dir/stream"
+    tail -c 1 < "$_capture_dir/stream" > "$_tmp" &
+    local _capture_pid="$!"
     "${cmd[@]}" \
-      | tee >(tail -c 1 > "$_tmp")
+      | tee "$_capture_dir/stream"
+    wait "$_capture_pid"
     if [[ -s "$_tmp" ]]; then
       # Command substitution strips trailing newlines; the sentinel preserves one.
       last_char="$(cat "$_tmp" 2>/dev/null || true; printf x)"
       last_char="${last_char%x}"
       first=0
     fi
-    rm -f "$_tmp"
+    rm -f "$_capture_dir/stream" "$_tmp"
+    rmdir "$_capture_dir"
 
   done
 }
 
 make_groups_file() {
   # $1 = tsv (path<TAB>size)
-  # stdout: one line per group with space-separated file paths (no empty groups)
+  # stdout: one line per group with unit-separator-delimited paths (no empty groups)
   awk -F'\t' -v MAX="$MAX" -v file_sep="$GROUP_FILE_SEPARATOR" '
     {
       f=$1; sz=$2+0;
@@ -424,7 +429,7 @@ process_all_global() {
 }
 
 fuse_group_from_line() {
-  # $1 = "file1 file2 ..."
+  # $1 = group with paths delimited by GROUP_FILE_SEPARATOR
   # $2 = outfile
   local line="$1" out="$2"
   local tmplist
