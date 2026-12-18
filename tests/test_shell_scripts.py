@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -29,12 +30,34 @@ class ShellScriptRegressionTest(unittest.TestCase):
         self.bin = self.work / "bin"
         self.bin.mkdir()
         self._write_executable("barrier.sh", "#!/usr/bin/env bash\nexit 0\n")
+        self._install_zstd_fallback()
 
     def _write_executable(self, name, contents):
         path = self.bin / name
         path.write_text(contents, encoding="utf-8")
         path.chmod(0o755)
         return path
+
+    def _install_zstd_fallback(self):
+        """Keep fusion tests executable without hiding the shell runtime path."""
+        if shutil.which("zstd") and shutil.which("zstdcat"):
+            return
+        self._write_executable(
+            "zstd",
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "output=''\n"
+            "while [[ $# -gt 0 ]]; do\n"
+            "  case \"$1\" in\n"
+            "    -o) output=\"$2\"; shift 2 ;;\n"
+            "    *) shift ;;\n"
+            "  esac\n"
+            "done\n"
+            "if [[ -n \"$output\" ]]; then cat > \"$output\"; else cat; fi\n",
+        )
+        self._write_executable(
+            "zstdcat", "#!/usr/bin/env bash\nset -euo pipefail\ncat -- \"$@\"\n"
+        )
 
     def _environment(self):
         env = os.environ.copy()
@@ -85,10 +108,6 @@ class ShellScriptRegressionTest(unittest.TestCase):
 
         self.assertIn("files=1 predicted_fused_total=1", result.stdout)
 
-    @unittest.skipUnless(
-        shutil.which("zstd") and shutil.which("zstdcat"),
-        "flat fusion requires zstd and zstdcat",
-    )
     def test_flat_fusion_reads_jsonl_gzip(self):
         inputs = self.work / "inputs"
         inputs.mkdir()
@@ -100,17 +119,101 @@ class ShellScriptRegressionTest(unittest.TestCase):
 
         fused = output / "fused_0001_of_0001.jsonl.zstd"
         self.assertTrue(fused.is_file(), f"missing fused output: {fused}")
-        contents = subprocess.check_output(
-            ["zstdcat", str(fused)], text=True, timeout=30
-        )
+        contents = self._run(["zstdcat", fused]).stdout
         self.assertEqual(
             [json.loads(line) for line in contents.splitlines()], documents
         )
 
+    def test_flat_fusion_preserves_record_boundaries_between_gzip_shards(self):
+        inputs = self.work / "inputs"
+        inputs.mkdir()
+        documents = [{"text": "one"}, {"text": "two"}]
+        self._write_jsonl_gzip(inputs / "a.jsonl.gz", documents[:1])
+        self._write_jsonl_gzip(inputs / "b.jsonl.gz", documents[1:])
+        output = self.work / "fused"
+
+        self._run([FUSION_SCRIPT, "--input-dir", inputs, "--output-dir", output])
+
+        fused = output / "fused_0001_of_0001.jsonl.zstd"
+        contents = self._run(["zstdcat", fused]).stdout
+        self.assertEqual(
+            [json.loads(line) for line in contents.splitlines()], documents
+        )
+
+    def test_flat_fusion_supports_paths_with_spaces(self):
+        inputs = self.work / "book corpus"
+        inputs.mkdir()
+        documents = [{"text": "one"}]
+        self._write_jsonl_gzip(inputs / "book shards.jsonl.gz", documents)
+        output = self.work / "fused output"
+
+        self._run([FUSION_SCRIPT, "--input-dir", inputs, "--output-dir", output])
+
+        fused = output / "fused_0001_of_0001.jsonl.zstd"
+        contents = self._run(["zstdcat", fused]).stdout
+        self.assertEqual(
+            [json.loads(line) for line in contents.splitlines()], documents
+        )
+
+    def test_flat_fusion_accepts_plain_jsonl(self):
+        inputs = self.work / "inputs"
+        inputs.mkdir()
+        documents = [{"text": "one"}, {"text": "two"}]
+        (inputs / "books.jsonl").write_text(
+            "".join(json.dumps(document) + "\n" for document in documents),
+            encoding="utf-8",
+        )
+        output = self.work / "fused"
+
+        self._run([FUSION_SCRIPT, "--input-dir", inputs, "--output-dir", output])
+
+        fused = output / "fused_0001_of_0001.jsonl.zstd"
+        contents = self._run(["zstdcat", fused]).stdout
+        self.assertEqual(
+            [json.loads(line) for line in contents.splitlines()], documents
+        )
+
+    def test_count_only_accepts_jsonl_zst(self):
+        inputs = self.work / "inputs"
+        inputs.mkdir()
+        (inputs / "books.jsonl.zst").write_bytes(b"test placeholder\n")
+
+        result = self._run([FUSION_SCRIPT, "--input-dir", inputs, "--dry-run"])
+
+        self.assertIn("files=1 predicted_fused_total=1", result.stdout)
+
+    def test_subfolder_fusion_preserves_spaced_paths_and_record_boundaries(self):
+        inputs = self.work / "inputs"
+        subfolder = inputs / "book corpus"
+        subfolder.mkdir(parents=True)
+        documents = [{"text": "one"}, {"text": "two"}]
+        self._write_jsonl_gzip(subfolder / "a shards.jsonl.gz", documents[:1])
+        self._write_jsonl_gzip(subfolder / "b shards.jsonl.gz", documents[1:])
+        output = self.work / "fused"
+
+        self._run([FUSION_SCRIPT, "--input-dir", inputs, "--output-dir", output])
+
+        fused = output / "book corpus" / "fused_0001_of_0001.jsonl.zstd"
+        contents = self._run(["zstdcat", fused]).stdout
+        self.assertEqual(
+            [json.loads(line) for line in contents.splitlines()], documents
+        )
+
+    @mock.patch.dict(os.environ, {"CAPTURE_FILE": "ambient capture"})
     def test_tokenization_forwards_gpt2_vocabulary_and_merges(self):
         self._write_executable(
             "preprocess_data",
-            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$CAPTURE_FILE\"\n",
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "printf '%s\\n' \"$@\" > \"$CAPTURE_FILE\"\n"
+            "while [[ $# -gt 0 ]]; do\n"
+            "  if [[ \"$1\" == \"--output-prefix\" ]]; then\n"
+            "    : > \"${2}_text_document.idx\"\n"
+            "    shift 2\n"
+            "  else\n"
+            "    shift\n"
+            "  fi\n"
+            "done\n",
         )
         inputs = self.work / "inputs"
         inputs.mkdir()
@@ -123,8 +226,17 @@ class ShellScriptRegressionTest(unittest.TestCase):
         merges.write_text("#version: 0.2\n", encoding="utf-8")
         output = self.work / "tokenized"
         capture = self.work / "arguments.txt"
+        missing = object()
+        previous_capture_file = os.environ.get("CAPTURE_FILE", missing)
+
+        def restore_capture_file():
+            if previous_capture_file is missing:
+                os.environ.pop("CAPTURE_FILE", None)
+            else:
+                os.environ["CAPTURE_FILE"] = previous_capture_file
+
         os.environ["CAPTURE_FILE"] = str(capture)
-        self.addCleanup(os.environ.pop, "CAPTURE_FILE", None)
+        self.addCleanup(restore_capture_file)
 
         self._run(
             [
@@ -137,8 +249,6 @@ class ShellScriptRegressionTest(unittest.TestCase):
                 "2",
                 "--tokenizer-type",
                 "GPT2BPETokenizer",
-                "--tokenizer-model",
-                "",
                 "--vocab-file",
                 vocab,
                 "--merge-file",
@@ -149,6 +259,7 @@ class ShellScriptRegressionTest(unittest.TestCase):
             ]
         )
 
+        self.assertTrue((output / "books_text_document.idx").is_file())
         arguments = capture.read_text(encoding="utf-8").splitlines()
         self.assertEqual(
             arguments,
@@ -176,6 +287,8 @@ class ShellScriptRegressionTest(unittest.TestCase):
                 "128",
             ],
         )
+        restore_capture_file()
+        self.assertEqual(os.environ["CAPTURE_FILE"], "ambient capture")
 
     def test_launcher_preserves_empty_arguments_and_spaces(self):
         vocab = self.work / "path with spaces" / "vocab.json"

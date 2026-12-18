@@ -78,6 +78,20 @@ export OMP_NUM_THREADS=1
 nice -n 5 ionice -c2 -n5 true 2>/dev/null || true
 
 # ------------------ helpers ------------------
+# Spaces are valid in input paths, so groups use an internal non-whitespace
+# separator instead of serializing filenames as space-separated text.
+GROUP_FILE_SEPARATOR=$'\x1f'
+
+find_json_inputs() {
+  local root="$1"
+  find "$root" -type f \( \
+    -name '*.jsonl.zstd' -o -name '*.jsonl.zst' -o \
+    -name '*.json.zstd' -o -name '*.json.zst' -o \
+    -name '*.jsonl.gz' -o -name '*.json.gz' -o \
+    -name '*.jsonl' -o -name '*.json' \
+  \) -printf '%p\t%s\n' | sort -V
+}
+
 decompress_stream() {
   # Decompress each input (paths on stdin) to stdout.
   # Insert a single "\n" *only if* the previous file's last byte wasn't a newline.
@@ -105,7 +119,9 @@ decompress_stream() {
     # shellcheck disable=SC2069
     "${cmd[@]}" \
       | tee >(tail -c 1 > "$_tmp")
-    last_char="$(cat "$_tmp" 2>/dev/null || true)"
+    last_char="$(cat "$_tmp" 2>/dev/null || true; printf x)"
+    # Command substitution strips trailing newlines; the sentinel preserves them.
+    last_char="${last_char%x}"
     rm -f "$_tmp"
 
     first=0
@@ -115,11 +131,11 @@ decompress_stream() {
 make_groups_file() {
   # $1 = tsv (path<TAB>size)
   # stdout: one line per group with space-separated file paths (no empty groups)
-  awk -F'\t' -v MAX="$MAX" '
+  awk -F'\t' -v MAX="$MAX" -v file_sep="$GROUP_FILE_SEPARATOR" '
     {
       f=$1; sz=$2+0;
       if (cur>0 && cur+sz>MAX) { print group; group=""; cur=0 }
-      group = (group=="" ? f : group " " f);
+      group = (group=="" ? f : group file_sep f);
       cur += sz;
     }
     END { if (group!="") print group }
@@ -177,8 +193,7 @@ count_only_subfolders() {
 count_only_flat() {
   local tsv
   tsv="$(mktemp)"
-  find "$ROOT" -type f \( -name '*.jsonl.zstd' -o -name '*.json.gz' -o -name '*.jsonl.gz' \) \
-    -printf '%p\t%s\n' | sort -V > "$tsv"
+  find_json_inputs "$ROOT" > "$tsv"
 
   local nfiles
   nfiles=$(wc -l < "$tsv" | tr -d '[:space:]')
@@ -296,7 +311,7 @@ process_all_subfolders_distributed() {
     # Get extension from first file in group
     local firstfile
     local tmplist; tmplist="$(mktemp)"
-    tr ' ' '\n' <<< "$files" | sed '/^$/d' > "$tmplist"
+    tr "$GROUP_FILE_SEPARATOR" '\n' <<< "$files" | sed '/^$/d' > "$tmplist"
     
     firstfile=$(awk 'NR==1{print; exit}' "$tmplist")
     local ext
@@ -326,7 +341,7 @@ process_all_subfolders_distributed() {
 
     # Write file list for this group to a temp file and fuse it
     local tmplist; tmplist="$(mktemp)"
-    tr ' ' '\n' <<< "$files" | sed '/^$/d' > "$tmplist"
+    tr "$GROUP_FILE_SEPARATOR" '\n' <<< "$files" | sed '/^$/d' > "$tmplist"
     if [[ ! -s "$tmplist" ]]; then
       echo "  (empty group, skipping)"; rm -f "$tmplist"; continue
     fi
@@ -408,7 +423,7 @@ fuse_group_from_line() {
   local line="$1" out="$2"
   local tmplist
   tmplist="$(mktemp)"
-  tr ' ' '\n' <<< "$line" | sed '/^$/d' > "$tmplist"
+  tr "$GROUP_FILE_SEPARATOR" '\n' <<< "$line" | sed '/^$/d' > "$tmplist"
   if [[ ! -s "$tmplist" ]]; then
     echo "  (empty group, skipping)"; rm -f "$tmplist"; return 0
   fi
@@ -424,8 +439,7 @@ process_subfolder_single() {
   mkdir -p "$outdir"
 
   local tsv="$outdir/files_and_sizes.tsv"
-  find "$subdir" -type f \( -name '*.jsonl.zstd' -o -name '*.json.gz' -o -name '*.jsonl.gz' \) \
-      -printf '%p\t%s\n' | sort -V > "$tsv"
+  find_json_inputs "$subdir" > "$tsv"
   if [[ ! -s "$tsv" ]]; then
     echo "  [rank $RANK] $subname: no matching files"
     return
@@ -464,8 +478,7 @@ process_folder_distributed() {
 
   echo "[rank $RANK] dclm: building global list"
   local tsv="$outdir/files_and_sizes_$RANK.tsv"
-  find "$subdir" -type f \( -name '*.jsonl.zstd' -o -name '*.json.gz' -o -name '*.jsonl.gz' \) \
-      -printf '%p\t%s\n' | sort -V > "$tsv"
+  find_json_inputs "$subdir" > "$tsv"
   if [[ ! -s "$tsv" ]]; then
     echo "  [rank $RANK] dclm: no matching files"
     return
