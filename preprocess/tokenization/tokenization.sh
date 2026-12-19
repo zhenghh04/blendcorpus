@@ -9,6 +9,8 @@ usage() {
   echo "  --num-workers  Number of workers per file (default: 1)"
   echo "  --tokenizer-type    Tokenizer type to use (default: Llama2Tokenizer)"
   echo "  --tokenizer-model Tokenizer model"
+  echo "  --vocab-file   Path to the vocabulary file (for example, GPT-2 vocab.json)"
+  echo "  --merge-file   Path to the BPE merge file (for example, GPT-2 merges.txt)"
   echo "  --seq-length    sequence length"
   echo "  --append-eod   Append end-of-document token if set (passed to Python script)"
   exit 1
@@ -32,6 +34,9 @@ OUTPUT_DIR=""
 NUM_WORKERS=1
 SEQ_LENGTH=2048
 TOKENIZER_TYPE="Llama2Tokenizer"
+TOKENIZER_MODEL=""
+VOCAB_FILE=""
+MERGE_FILE=""
 FILE_LIST=""
 APPEND_EOD=""
 
@@ -43,6 +48,8 @@ while [[ $# -gt 0 ]]; do
     --num-workers)  NUM_WORKERS="$2"; shift 2 ;;
     --tokenizer-type)     TOKENIZER_TYPE="$2"; shift 2 ;;
     --tokenizer-model)    TOKENIZER_MODEL="$2"; shift 2 ;;
+    --vocab-file)         VOCAB_FILE="$2"; shift 2 ;;
+    --merge-file)         MERGE_FILE="$2"; shift 2 ;;
     --seq-length)         SEQ_LENGTH="$2"; shift 2 ;;
     --append-eod) APPEND_EOD="--append-eod"; shift ;;
     --file-list)    FILE_LIST="$2"; shift 2 ;;
@@ -68,6 +75,8 @@ if [[ $RANK == 0 ]]; then
 	echo "  NUM_WORKERS=$NUM_WORKERS"
 	echo "  TOKENIZER_TYPE=$TOKENIZER_TYPE"
 	echo "  TOKENIZER_MODEL=${TOKENIZER_MODEL}"
+	echo "  VOCAB_FILE=${VOCAB_FILE}"
+	echo "  MERGE_FILE=${MERGE_FILE}"
 	echo "  SEQ_LENGTH=${SEQ_LENGTH}"
 	echo "  APPEND_EOD=$APPEND_EOD"
 	echo "-------------------------"
@@ -159,6 +168,7 @@ for (( i=$RANK; i<$total; i+=$WORLD_SIZE )); do
       echo "${infile} already tokenized"
   else
       RANK=0 WORLD_SIZE=1 preprocess_data --input "$infile" --json-keys text --text-column text --tokenizer-type "$TOKENIZER_TYPE" --tokenizer-model "$TOKENIZER_MODEL" \
+	  --vocab-file "$VOCAB_FILE" --merge-file "$MERGE_FILE" \
 	  --output-prefix "$outprefix" --workers "$NUM_WORKERS" $APPEND_EOD --seq-length $SEQ_LENGTH
   fi
 done
