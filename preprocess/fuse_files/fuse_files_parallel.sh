@@ -93,10 +93,12 @@ find_json_inputs() {
 }
 
 find_subfolder_inputs() {
-  # These flows also merge Parquet; *.json* covers every JSON/JSONL suffix.
+  # These flows also merge Parquet, but exclude JSON backups and partial files.
   local root="$1"
-  find "$root" -type f \( -name '*.json*' -o -name '*.parquet' \) \
-    -printf '%p\t%s\n' | sort -V
+  {
+    find_json_inputs "$root"
+    find "$root" -type f -name '*.parquet' -printf '%p\t%s\n'
+  } | sort -V
 }
 
 decompress_stream() {
@@ -104,6 +106,11 @@ decompress_stream() {
   # Insert a single "\n" *only if* the previous file's last byte wasn't a newline.
   local first=1
   local last_char=""
+  local _capture_dir; _capture_dir="$(mktemp -d)"
+  local _tmp="$_capture_dir/last_byte"
+  local _fifo="$_capture_dir/stream"
+  # Signals and other abnormal exits must not leave the private FIFO behind.
+  trap 'rm -f -- "$_tmp" "$_fifo" || true; rmdir -- "$_capture_dir" 2>/dev/null || true' EXIT
   while IFS= read -r f; do
     case "$f" in
 	*.jsonl.zstd|*.json.zstd|*.json.zst|*.jsonl.zst)
@@ -123,14 +130,12 @@ decompress_stream() {
 
     # Stream once through a private FIFO and wait for tail before reading its
     # capture; anonymous process substitution would still be asynchronous here.
-    local _capture_dir; _capture_dir="$(mktemp -d)"
-    local _tmp="$_capture_dir/last_byte"
-    mkfifo "$_capture_dir/stream"
-    tail -c 1 < "$_capture_dir/stream" > "$_tmp" &
+    mkfifo "$_fifo"
+    tail -c 1 < "$_fifo" > "$_tmp" &
     local _capture_pid="$!"
     local _stream_status=0
     "${cmd[@]}" \
-      | tee "$_capture_dir/stream" || _stream_status=$?
+      | tee "$_fifo" || _stream_status=$?
     local _capture_status=0
     wait "$_capture_pid" || _capture_status=$?
     if [[ -s "$_tmp" ]]; then
@@ -139,12 +144,17 @@ decompress_stream() {
       last_char="${last_char%x}"
       first=0
     fi
-    rm -f "$_capture_dir/stream" "$_tmp"
-    rmdir "$_capture_dir"
-    if (( _stream_status != 0 )); then return "$_stream_status"; fi
-    if (( _capture_status != 0 )); then return "$_capture_status"; fi
+    rm -f -- "$_fifo" "$_tmp"
+    if (( _stream_status != 0 || _capture_status != 0 )); then
+      rmdir -- "$_capture_dir"
+      trap - EXIT
+      if (( _stream_status != 0 )); then return "$_stream_status"; fi
+      return "$_capture_status"
+    fi
 
   done
+  rmdir -- "$_capture_dir"
+  trap - EXIT
 }
 
 make_groups_file() {

@@ -218,6 +218,40 @@ class ShellScriptRegressionTest(unittest.TestCase):
             [json.loads(line) for line in contents.splitlines()], documents
         )
 
+    def test_flat_fusion_cleans_fifo_scratch_directory_on_shell_signal(self):
+        scratch = self.work / "scratch"
+        scratch.mkdir()
+        inputs = self.work / "inputs"
+        inputs.mkdir()
+        (inputs / "broken.jsonl.gz").write_bytes(b"not gzipped")
+        for name in ("gzip", "pigz"):
+            self._write_executable(
+                name,
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "if [[ \"${1:-}\" == \"-dc\" ]]; then\n"
+                "  printf 'injected shell termination\\n' >&2\n"
+                "  kill -TERM \"$PPID\"\n"
+                "  exit 23\n"
+                "fi\n"
+                "exit 64\n",
+            )
+        output = self.work / "fused"
+
+        with mock.patch.dict(os.environ, {"TMPDIR": str(scratch)}):
+            result = subprocess.run(
+                [str(FUSION_SCRIPT), "--input-dir", str(inputs), "--output-dir", str(output)],
+                cwd=self.work,
+                env=self._environment(),
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("injected shell termination", result.stderr)
+        self.assertEqual([path for path in scratch.iterdir() if path.is_dir()], [])
+
     def test_flat_fusion_empty_shard_after_unterminated_shard(self):
         inputs = self.work / "inputs"
         inputs.mkdir()
@@ -284,6 +318,7 @@ class ShellScriptRegressionTest(unittest.TestCase):
         documents = [{"text": "one"}, {"text": "two"}]
         self._write_jsonl_gzip(subfolder / "a shards.jsonl.gz", documents[:1])
         self._write_jsonl_gzip(subfolder / "b shards.jsonl.gz", documents[1:])
+        (subfolder / "ignored.json.bak").write_text("not an input\n", encoding="utf-8")
         output = self.work / "fused"
 
         self._run([FUSION_SCRIPT, "--input-dir", inputs, "--output-dir", output])
