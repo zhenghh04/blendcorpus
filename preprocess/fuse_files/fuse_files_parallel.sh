@@ -180,7 +180,7 @@ count_groups_in_tsv() {
       cur += sz
     }
     END {
-      if (cur>0) n++
+      if (NR>0) n++
       print n+0
     }
   ' "$1"

@@ -109,6 +109,19 @@ class ShellScriptRegressionTest(unittest.TestCase):
 
         self.assertIn("files=1 predicted_fused_total=1", result.stdout)
 
+    def test_count_only_matches_fusion_for_zero_byte_inputs(self):
+        inputs = self.work / "inputs"
+        inputs.mkdir()
+        output = self.work / "fused"
+        (inputs / "a.jsonl").touch()
+        (inputs / "b.jsonl").touch()
+
+        preview = self._run([FUSION_SCRIPT, "--input-dir", inputs, "--dry-run"])
+        self._run([FUSION_SCRIPT, "--input-dir", inputs, "--output-dir", output])
+        actual = list(output.glob("fused_*.jsonl.zstd"))
+        self.assertEqual(len(actual), 1)
+        self.assertIn(f"files=2 predicted_fused_total={len(actual)} ", preview.stdout)
+
     def test_flat_fusion_reads_jsonl_gzip(self):
         inputs = self.work / "inputs"
         inputs.mkdir()
