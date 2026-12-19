@@ -188,6 +188,8 @@ class ShellScriptRegressionTest(unittest.TestCase):
         )
 
     def test_flat_fusion_waits_for_last_byte_capture(self):
+        # A named FIFO can strand its reader if the writer is interrupted.
+        self._write_executable("mkfifo", "#!/bin/sh\nexit 93\n")
         real_tail = shutil.which("tail")
         self.assertIsNotNone(real_tail)
         self._write_executable(

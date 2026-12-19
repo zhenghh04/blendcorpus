@@ -106,11 +106,8 @@ decompress_stream() {
   # Insert a single "\n" *only if* the previous file's last byte wasn't a newline.
   local first=1
   local last_char=""
-  local _capture_dir; _capture_dir="$(mktemp -d)"
-  local _tmp="$_capture_dir/last_byte"
-  local _fifo="$_capture_dir/stream"
-  # Signals and other abnormal exits must not leave the private FIFO behind.
-  trap 'rm -f -- "$_tmp" "$_fifo" || true; rmdir -- "$_capture_dir" 2>/dev/null || true' EXIT
+  local captured
+  # fd 3 (scoped to the loop below) is the compressor's input pipe.
   while IFS= read -r f; do
     case "$f" in
 	*.jsonl.zstd|*.json.zstd|*.json.zst|*.jsonl.zst)
@@ -128,33 +125,14 @@ decompress_stream() {
       last_char=$'\n'
     fi
 
-    # Stream once through a private FIFO and wait for tail before reading its
-    # capture; anonymous process substitution would still be asynchronous here.
-    mkfifo "$_fifo"
-    tail -c 1 < "$_fifo" > "$_tmp" &
-    local _capture_pid="$!"
-    local _stream_status=0
-    "${cmd[@]}" \
-      | tee "$_fifo" || _stream_status=$?
-    local _capture_status=0
-    wait "$_capture_pid" || _capture_status=$?
-    if [[ -s "$_tmp" ]]; then
-      # Command substitution strips trailing newlines; the sentinel preserves one.
-      last_char="$(cat "$_tmp" 2>/dev/null || true; printf x)"
-      last_char="${last_char%x}"
+    # tee forwards to the compressor; its stdout feeds a synchronous capture.
+    # Append a sentinel only on pipeline success to preserve a trailing newline.
+    captured="$("${cmd[@]}" | tee /dev/fd/3 | tail -c 1 && printf x)" || return $?
+    if [[ "$captured" != x ]]; then
+      last_char="${captured%x}"
       first=0
     fi
-    rm -f -- "$_fifo" "$_tmp"
-    if (( _stream_status != 0 || _capture_status != 0 )); then
-      rmdir -- "$_capture_dir"
-      trap - EXIT
-      if (( _stream_status != 0 )); then return "$_stream_status"; fi
-      return "$_capture_status"
-    fi
-
-  done
-  rmdir -- "$_capture_dir"
-  trap - EXIT
+  done 3>&1
 }
 
 make_groups_file() {
