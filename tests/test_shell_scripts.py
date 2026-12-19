@@ -218,6 +218,56 @@ class ShellScriptRegressionTest(unittest.TestCase):
             [json.loads(line) for line in contents.splitlines()], documents
         )
 
+    def test_flat_fusion_empty_shard_after_unterminated_shard(self):
+        inputs = self.work / "inputs"
+        inputs.mkdir()
+        documents = [{"text": "one"}, {"text": "two"}]
+        (inputs / "a.jsonl").write_text(json.dumps(documents[0]), encoding="utf-8")
+        (inputs / "b.jsonl").write_bytes(b"")
+        (inputs / "c.jsonl").write_text(json.dumps(documents[1]), encoding="utf-8")
+        output = self.work / "fused"
+
+        self._run([FUSION_SCRIPT, "--input-dir", inputs, "--output-dir", output])
+
+        fused = output / "fused_0001_of_0001.jsonl.zstd"
+        contents = self._run(["zstdcat", fused]).stdout
+        self.assertEqual(
+            [json.loads(line) for line in contents.splitlines()], documents
+        )
+
+    def test_flat_fusion_cleans_fifo_scratch_directory_on_stream_failure(self):
+        scratch = self.work / "scratch"
+        scratch.mkdir()
+        inputs = self.work / "inputs"
+        inputs.mkdir()
+        (inputs / "broken.jsonl.gz").write_bytes(b"not gzipped")
+        for name in ("gzip", "pigz"):
+            self._write_executable(
+                name,
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "if [[ \"${1:-}\" == \"-dc\" ]]; then\n"
+                "  printf 'injected decompressor failure\\n' >&2\n"
+                "  exit 23\n"
+                "fi\n"
+                "exit 64\n",
+            )
+        output = self.work / "fused"
+
+        with mock.patch.dict(os.environ, {"TMPDIR": str(scratch)}):
+            result = subprocess.run(
+                [str(FUSION_SCRIPT), "--input-dir", str(inputs), "--output-dir", str(output)],
+                cwd=self.work,
+                env=self._environment(),
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("injected decompressor failure", result.stderr)
+        self.assertEqual([path for path in scratch.iterdir() if path.is_dir()], [])
+
     def test_count_only_accepts_jsonl_zst(self):
         inputs = self.work / "inputs"
         inputs.mkdir()

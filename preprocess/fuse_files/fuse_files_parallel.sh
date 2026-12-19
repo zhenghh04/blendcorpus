@@ -118,6 +118,7 @@ decompress_stream() {
     # Only add a separator if not first and prior file didn't end with a newline
     if (( ! first )) && [[ "$last_char" != $'\n' ]]; then
       printf '\n'
+      last_char=$'\n'
     fi
 
     # Stream once through a private FIFO and wait for tail before reading its
@@ -127,9 +128,11 @@ decompress_stream() {
     mkfifo "$_capture_dir/stream"
     tail -c 1 < "$_capture_dir/stream" > "$_tmp" &
     local _capture_pid="$!"
+    local _stream_status=0
     "${cmd[@]}" \
-      | tee "$_capture_dir/stream"
-    wait "$_capture_pid"
+      | tee "$_capture_dir/stream" || _stream_status=$?
+    local _capture_status=0
+    wait "$_capture_pid" || _capture_status=$?
     if [[ -s "$_tmp" ]]; then
       # Command substitution strips trailing newlines; the sentinel preserves one.
       last_char="$(cat "$_tmp" 2>/dev/null || true; printf x)"
@@ -138,6 +141,8 @@ decompress_stream() {
     fi
     rm -f "$_capture_dir/stream" "$_tmp"
     rmdir "$_capture_dir"
+    if (( _stream_status != 0 )); then return "$_stream_status"; fi
+    if (( _capture_status != 0 )); then return "$_capture_status"; fi
 
   done
 }
@@ -346,14 +351,13 @@ process_all_subfolders_distributed() {
     #local outfile; outfile=$(printf "%s/fused_%04d_of_%04d.jsonl.zstd" "$outdir" "$idx" "$ng_sub")
     if grep -Fxq "$outfile" "$COMPLETE_ALL"; then
       echo "  [rank $RANK] $sub: exists, skip $(basename "$outfile")"
+      rm -f "$tmplist"
       continue
     fi
 
     echo "  [rank $RANK] $sub: fuse group $idx/$ng_sub -> $(basename "$outfile")"
 
-    # Write file list for this group to a temp file and fuse it
-    local tmplist; tmplist="$(mktemp)"
-    tr "$GROUP_FILE_SEPARATOR" '\n' <<< "$files" | sed '/^$/d' > "$tmplist"
+    # Reuse the file list created for extension detection.
     if [[ ! -s "$tmplist" ]]; then
       echo "  (empty group, skipping)"; rm -f "$tmplist"; continue
     fi
